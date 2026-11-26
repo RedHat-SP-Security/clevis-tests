@@ -15,6 +15,7 @@ recommend:
   - expect
   - psmisc
   - curl
+  - python3
 duration: 5m
 enabled: true
 tag:
