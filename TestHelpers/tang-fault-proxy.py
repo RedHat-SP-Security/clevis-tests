@@ -12,6 +12,7 @@ contain several comma-separated modes:
   block-adv        404 for GET /adv and /adv/<kid> (does not affect
                    /adv-kem)
   block-adv-kem    404 for GET /adv-kem
+  block-rec        404 for POST /rec/<kid> (does not affect /rec-kem)
   block-rec-kem    404 for POST /rec-kem/<kid>
   tamper-tang-pub  replace tang_pub in /rec/<kid> POST responses with the
                    key loaded from the optional fake-key file (simulates
@@ -69,6 +70,10 @@ class TangFaultProxy(BaseHTTPRequestHandler):
         if "block-rec-kem" in modes and self.command == "POST" \
                 and path.startswith("/rec-kem/"):
             self._failure("simulated /rec-kem failure")
+            return
+        if "block-rec" in modes and self.command == "POST" \
+                and (path == "/rec" or path.startswith("/rec/")):
+            self._failure("simulated /rec failure")
             return
 
         request_headers = {

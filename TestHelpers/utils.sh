@@ -441,3 +441,58 @@ save_jwe_header() {
 grep_b64() {
     rlRun "jose b64 dec -i \"$2\" -O - | grep -q \"$1\"" 0 "File '$2' should contain '$1' when b64-decrypted" || jose b64 dec -i "$2" -O -
 }
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Hybrid tang-pqc capability gate (shared)
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+# Detects whether the full hybrid tang-pqc stack is available: the
+# clevis-encrypt-tang-pqc client, jose with ML-KEM-768, and a running
+# tang server that reports hybrid_recovery via /version. Sets the global
+# HYBRID_AVAILABLE to true or false and logs the outcome, so callers can
+# condition entire test phases on it instead of checking inline. The URL
+# of the running tang server is the first argument. Returns 0 when the
+# full stack is available, 1 otherwise.
+#
+# Fail-closed semantics (harmonized with tang-tests TestHelpers/utils.sh):
+#   200 + hybrid_recovery: true   → HYBRID_AVAILABLE=true  (phases run)
+#   200 + valid JSON, no feature  → HYBRID_AVAILABLE=false (legitimate skip)
+#   200 + invalid JSON            → rlFail (broken build)
+#   404                           → HYBRID_AVAILABLE=false (pre-PQC build, skip)
+#   any other HTTP status / error → rlFail after retries (server error)
+hybrid_tang_pqc_gate() {
+    local tang_url="$1" attempt version_http
+
+    HYBRID_AVAILABLE=false
+
+    # The client and jose checks are independent of the server probe.
+    if ! command -v clevis-encrypt-tang-pqc >/dev/null 2>&1 || ! tang_has_kem; then
+        ${HYBRID_AVAILABLE} || rlLogInfo "Hybrid tang-pqc phases will not run: PQC client or jose not available"
+        return 1
+    fi
+
+    # Probe /version with a bounded timeout and a small retry window so a
+    # transient failure on an otherwise-healthy PQC host does not silently
+    # skip the hybrid phases.
+    for attempt in 1 2 3; do
+        version_http="$(curl -sS -o version.json -w '%{http_code}' --connect-timeout 5 --max-time 10 "${tang_url}/version" 2>/dev/null || echo 000)"
+        [ "${version_http}" != "000" ] && break
+        [ "${attempt}" -lt 3 ] && sleep 2
+    done
+
+    if [ "${version_http}" = "200" ]; then
+        if jq -e '.features.hybrid_recovery == true' version.json >/dev/null 2>&1; then
+            HYBRID_AVAILABLE=true
+        elif jq -e . version.json >/dev/null 2>&1; then
+            : # valid JSON, feature absent → legitimate skip
+        else
+            rlFail "tang /version returned 200 but the body is not valid JSON"
+        fi
+        rm -f version.json
+    elif [ "${version_http}" != "404" ]; then
+        rlFail "tang /version returned HTTP ${version_http}: expected 200 (PQC) or 404 (pre-PQC)"
+    fi
+
+    ${HYBRID_AVAILABLE} || rlLogInfo "Hybrid tang-pqc phases will not run: tang server not PQC-capable"
+    ${HYBRID_AVAILABLE}
+}
