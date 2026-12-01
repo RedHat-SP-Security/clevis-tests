@@ -50,6 +50,13 @@ rlJournalStart
             gen_tang_keys "tangd/db"
             start_tang_http "tangd/db" && port="$TANG_HTTP_PORT"
         fi
+
+        # The hybrid tang-pqc phases need the full PQC stack: the client
+        # (clevis-encrypt-tang-pqc), jose with ML-KEM-768, and a tang server
+        # that reports hybrid_recovery. Detect all three here so the phases
+        # below are either started or not started at all, not
+        # passing-but-empty on hosts with only a partial stack.
+        hybrid_tang_pqc_gate "http://localhost:$port"
     rlPhaseEnd
 
     rlPhaseStart FAIL "clevis encrypt, confirmed interactively"
@@ -102,7 +109,50 @@ CLEVIS_END
         rm -f adv plain enc plain2
     rlPhaseEnd
 
+    if ${HYBRID_AVAILABLE}; then
+    rlPhaseStartTest "clevis encrypt/decrypt tang-pqc (hybrid)"
+        start_tang_fault_proxy "http://localhost:$port" || rlFail "Tang fault proxy did not start"
+        echo -n "hybrid testing data string" > hybrid-plain
+        rlRun "clevis encrypt tang-pqc '{ \"url\": \"${TANG_PROXY_URL}\", \"alg\": \"ML-KEM-768\" }' -y < hybrid-plain > hybrid.jwe" 0 "Encrypt with the hybrid tang-pqc pin"
+        rlRun "jose jwe fmt -i- < hybrid.jwe > hybrid-jwe.json" 0 "Convert the compact JWE to general format"
+        rlRun "save_jwe_header hybrid-jwe.json hybrid-hdr.json" 0 "Decode the hybrid binding header"
+        rlAssertEquals "Hybrid binding uses the tang-pqc pin" "tang-pqc" "$(jq -r '.clevis.pin' hybrid-hdr.json)"
+        rlAssertEquals "Hybrid binding records the KEM algorithm" "ML-KEM-768" "$(jq -r '.clevis."tang-pqc".alg' hybrid-hdr.json)"
+        rlAssertEquals "Hybrid binding carries ECMR (kid) and KEM (kem_kid) material" "true" "$(jq -r '.kid and .kem_kid' hybrid-hdr.json)"
+        rlRun "clevis decrypt < hybrid.jwe > hybrid-plain2" 0 "Decrypt through the passthrough proxy"
+        rlAssertNotDiffer hybrid-plain hybrid-plain2
+    rlPhaseEnd
+
+    if [[ -n "${TANG_PROXY_PID:-}" ]]; then
+    rlPhaseStartTest "hybrid decrypt requires both recovery components"
+        printf 'block-rec-kem\n' > "${TANG_PROXY_MODE_FILE}"
+        : > "${TANG_PROXY_EVENTS}"
+        rlRun "curl -s -o /dev/null -w '%{http_code}' -X POST '${TANG_PROXY_URL}/rec-kem/healthcheck' | grep -q 404" 0 "Proxy confirms /rec-kem is blocked (404)"
+        if clevis decrypt < hybrid.jwe > hybrid-rec-kem-fail.out 2>&1; then
+            rlFail "Hybrid decrypt succeeded while /rec-kem was unavailable"
+            rlLogInfo "Unexpected decrypt output: $(<hybrid-rec-kem-fail.out)"
+        else
+            rlPass "Hybrid decrypt failed when the KEM component was unavailable"
+            rlLogInfo "Expected decrypt error: $(<hybrid-rec-kem-fail.out)"
+        fi
+        rlRun "grep -Eq '(^|[[:space:]])/rec-kem/' '${TANG_PROXY_EVENTS}'" 0 "KEM recovery was attempted"
+
+        printf 'block-rec\n' > "${TANG_PROXY_MODE_FILE}"
+        : > "${TANG_PROXY_EVENTS}"
+        if clevis decrypt < hybrid.jwe > hybrid-rec-fail.out 2>&1; then
+            rlFail "Hybrid decrypt succeeded while /rec was unavailable"
+            rlLogInfo "Unexpected decrypt output: $(<hybrid-rec-fail.out)"
+        else
+            rlPass "Hybrid decrypt failed when the ECMR component was unavailable"
+            rlLogInfo "Expected decrypt error: $(<hybrid-rec-fail.out)"
+        fi
+        rlRun "grep -Eq '(^|[[:space:]])/rec/' '${TANG_PROXY_EVENTS}'" 0 "ECMR recovery was attempted"
+    rlPhaseEnd
+    fi
+    fi
+
     rlPhaseStartCleanup
+        rlRun "stop_tang_fault_proxy" 0 "Stop the tang fault proxy"
         rlRun "stop_tang_http '$port'" 0 "Stop local Tang server"
         rlRun "popd"
         rlRun "rm -r $TmpDir" 0 "Removing tmp directory"

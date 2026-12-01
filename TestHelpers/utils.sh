@@ -441,3 +441,26 @@ save_jwe_header() {
 grep_b64() {
     rlRun "jose b64 dec -i \"$2\" -O - | grep -q \"$1\"" 0 "File '$2' should contain '$1' when b64-decrypted" || jose b64 dec -i "$2" -O -
 }
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Hybrid tang-pqc capability gate (shared)
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+# Detects whether the full hybrid tang-pqc stack is available: the
+# clevis-encrypt-tang-pqc client, jose with ML-KEM-768, and a running
+# tang server that reports hybrid_recovery via /version. Sets the global
+# HYBRID_AVAILABLE to true or false and logs the outcome, so callers can
+# condition entire test phases on it instead of checking inline. The URL
+# of the running tang server is the first argument. Returns 0 when the
+# full stack is available, 1 otherwise.
+hybrid_tang_pqc_gate() {
+    local tang_url="$1" version_response
+    HYBRID_AVAILABLE=false
+    if command -v clevis-encrypt-tang-pqc >/dev/null 2>&1 && tang_has_kem; then
+        if version_response="$(curl -fsS "${tang_url}/version" 2>/dev/null)"; then
+            jq -e '.features.hybrid_recovery == true' <<< "${version_response}" >/dev/null 2>&1 && HYBRID_AVAILABLE=true
+        fi
+    fi
+    ${HYBRID_AVAILABLE} || rlLogInfo "Hybrid tang-pqc phases will not run: PQC client, jose, or tang server not available"
+    ${HYBRID_AVAILABLE}
+}

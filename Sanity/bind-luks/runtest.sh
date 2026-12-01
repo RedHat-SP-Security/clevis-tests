@@ -51,6 +51,12 @@ rlJournalStart
             gen_tang_keys "tangd/db"
             start_tang_http "tangd/db" && port="$TANG_HTTP_PORT"
         fi
+
+        # The hybrid tang-pqc phase needs the full PQC stack: the client
+        # (clevis-encrypt-tang-pqc), jose with ML-KEM-768, and a tang server
+        # that reports hybrid_recovery. Detect all three here so the phase
+        # below is either started or not started at all.
+        hybrid_tang_pqc_gate "http://localhost:$port"
     rlPhaseEnd
 
     luks_setup
@@ -93,6 +99,22 @@ CLEVIS_END
             [ "$(luksmeta show -d "$lodev" -s 1)" ] || rlFail "no luksmeta data found in slot 1"
         fi
     rlPhaseEnd
+
+    luks_destroy
+    luks_setup
+
+    if ${HYBRID_AVAILABLE}; then
+    rlPhaseStartTest "clevis bind-luks tang-pqc (hybrid)"
+        rlRun "clevis luks bind -y -f -k pwfile -d \"$lodev\" tang-pqc '{ \"url\": \"http://localhost:$port\", \"alg\": \"ML-KEM-768\" }'" 0 "Bind LUKS2 with the hybrid tang-pqc pin"
+        rlRun "save_clevis_jwe \"$lodev\" hybrid-token.jwe" 0 "Extract the hybrid binding JWE from LUKS2 metadata"
+        rlRun "save_jwe_header hybrid-token.jwe hybrid-hdr.json" 0 "Decode the hybrid binding header"
+        rlAssertEquals "Hybrid binding uses the tang-pqc pin" "tang-pqc" "$(jq -r '.clevis.pin' hybrid-hdr.json)"
+        rlAssertEquals "Hybrid binding records the KEM algorithm" "ML-KEM-768" "$(jq -r '.clevis."tang-pqc".alg' hybrid-hdr.json)"
+        rlAssertEquals "Hybrid binding carries ECMR (kid) and KEM (kem_kid) material" "true" "$(jq -r '.kid and .kem_kid' hybrid-hdr.json)"
+        rlRun "clevis luks unlock -d \"$lodev\" -n clevis-hybrid-bind" 0 "Unlock through the hybrid binding"
+        rlRun "cryptsetup close clevis-hybrid-bind" 0 "Close the hybrid mapper"
+    rlPhaseEnd
+    fi
 
     luks_destroy
 
