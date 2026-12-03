@@ -16,6 +16,8 @@ recommend:
   - psmisc
   - curl
   - python3
+  - jq
+  - clevis-pin-tang-pqc
 duration: 5m
 enabled: true
 tag:
@@ -29,6 +31,8 @@ tag:
   - Tier1security
   - TierCandidatesPASS
   - ImageMode
+  - pqc
+  - hybrid
 tier: '1'
 extra-summary: /CoreOS/clevis/Sanity/pin-tang
 extra-task: /CoreOS/clevis/Sanity/pin-tang
