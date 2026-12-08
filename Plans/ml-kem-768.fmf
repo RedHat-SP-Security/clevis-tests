@@ -1,0 +1,30 @@
+summary: Build upstream jose and test ML-KEM-768
+
+environment:
+  JOSE_UPSTREAM_REF: refs/pull/184/head
+  JOSE_EXPECTED_COMMIT: d58a11cb4424617c57108ac4bd401b2f723542ce
+  JOSE_BUILD_DIR: /var/tmp/jose-upstream/build
+  JOSE_REQUIRE_PQC_TESTS: "yes"
+
+discover:
+
+- name: Upstream_tests_jose
+  how: fmf
+  url: https://github.com/RedHat-SP-Security/jose-tests.git
+  ref: pk_add_ML-KEM_test_scenario
+  test:
+    - /Setup/install-upstream-jose
+
+- name: Upstream_tests_clevis
+  how: fmf
+  test:
+    - /Sanity/hybrid-kem-no-fallback
+
+
+adjust:
+  - enabled: false
+    when: distro < rhel-10.4
+    continue: false
+
+execute:
+  how: tmt

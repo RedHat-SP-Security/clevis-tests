@@ -1,12 +1,13 @@
-summary: Hybrid PQC test against the internal sarroutb COPR builds
+summary: Hybrid PQC tests against the internal sarroutb COPR builds
 
 description: |
     Enables the internal sarroutb PQC COPR repositories (jose, tang,
-    clevis) and runs the hybrid tang-pqc test against those builds. The
-    repositories are enabled with the default prepare order (50), before
-    the test require packages are installed (order 70), so the
-    clevis/tang/jose PQC builds are pulled from the COPRs and not from
-    the compose. The guest must be able to reach copr.devel.redhat.com.
+    clevis) and runs the tests with hybrid tang-pqc phases against those
+    builds. The repositories are enabled with the default prepare order
+    (50), before the test require packages are installed (order 70), so
+    the clevis/tang/jose PQC builds are pulled from the COPRs and not
+    from the compose. The guest must be able to reach
+    copr.devel.redhat.com.
 
 prepare:
   - name: Enable the internal PQC COPR repositories
@@ -20,7 +21,9 @@ discover:
   - name: hybrid-pqc
     how: fmf
     test:
-      - /Sanity/hybrid-kem-no-fallback
+#      - /Sanity/hybrid-kem-no-fallback
+      - /Sanity/pin-tang
+      - /Sanity/bind-luks
 
 execute:
   how: tmt

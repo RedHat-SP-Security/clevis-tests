@@ -14,7 +14,6 @@ framework: beakerlib
 require:
   - clevis
   - clevis-luks
-  - clevis-pin-tang-pqc
   - curl
   - cryptsetup
   - jose
@@ -23,6 +22,8 @@ require:
   - psmisc
   - tang
   - socat
+recommend:
+  - clevis-pin-tang-pqc
 duration: 30m
 enabled: true
 tag:
@@ -31,11 +32,9 @@ tag:
   - Tier1
   - CI-Tier-1
 tier: '1'
-link:
-  - implements: https://redhat.atlassian.net/browse/SECENGSP-12598
 adjust:
   - enabled: false
-    when: distro < rhel-10.4 or distro < fedora-45
-    because: the hybrid PQC stack (clevis-pin-tang-pqc and ML-KEM-enabled tang and jose) is available from RHEL 10.4 and Fedora 45
+    when: distro < rhel-10.4 or distro < fedora-46
+    because: the hybrid PQC stack (clevis-pin-tang-pqc and ML-KEM-enabled tang and jose) is available from RHEL 10.4 and Fedora 46; Fedora 45 does not ship the packages in the standard repositories yet
     continue: false
 id: f141c790-ff81-4da8-bcdf-ce6960384d18
