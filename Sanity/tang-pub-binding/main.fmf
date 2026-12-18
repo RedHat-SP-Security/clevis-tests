@@ -1,4 +1,3 @@
-id: 470ec929-f74d-4e3d-be71-cb72f26c8e4b
 summary: Verify tang_pub in /rec response and binding storage semantics
 description: |
     Verify the /rec/$kid endpoint returns tang_pub in its response, that the
@@ -54,3 +53,4 @@ adjust:
   - enabled: false
     when: distro < fedora-45
     continue: false
+id: 470ec929-f74d-4e3d-be71-cb72f26c8e4b
