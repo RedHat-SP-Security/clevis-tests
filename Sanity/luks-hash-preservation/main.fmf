@@ -1,4 +1,3 @@
-id: 5b03df6f-205e-4a54-9299-5b125893402f
 summary: Verify clevis luks bind/regen/edit preserve non-default hash algorithm
 description: |
     Clevis operations (bind, regen, edit) must preserve the hash algorithm
@@ -30,3 +29,4 @@ adjust:
   - enabled: false
     when: distro ~< rhel-8.2
     continue: false
+id: 5b03df6f-205e-4a54-9299-5b125893402f
