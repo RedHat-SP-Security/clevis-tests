@@ -435,11 +435,25 @@ save_jwe_header() {
     jq -j '.protected' "$1" | jose b64 dec -i- > "$2"
 }
 
-# Asserts that the base64-decoded content of FILE ($2) contains STRING
-# ($1). On failure the decoded content is printed to the test log, which
-# makes payload mismatches easier to diagnose than a bare grep failure.
+# Asserts that the protected header of the compact JWE in FILE ($2)
+# contains STRING ($1). The header is decoded explicitly instead of
+# streaming `jose b64 dec` over the raw file: that old trick relied on
+# jose aborting at the first '.' separator only after the header had
+# been decoded, which no longer holds since jose 16 grew the decode
+# window to 1024 bytes - a JWE smaller than the window produces no
+# output at all before the abort (observed with the small headers of
+# tang_pub-mode bindings, where no advertisement is embedded). On
+# failure the decoded header is printed to the test log, which makes
+# payload mismatches easier to diagnose than a bare grep failure.
 grep_b64() {
-    rlRun "jose b64 dec -i \"$2\" -O - | grep -q \"$1\"" 0 "File '$2' should contain '$1' when b64-decrypted" || jose b64 dec -i "$2" -O -
+    if ! jose jwe fmt -i- < "$2" | jose fmt -j- -Og protected -u- \
+            | jose b64 dec -i- > "${TmpDir:-/tmp}/grep_b64.hdr" 2>/dev/null; then
+        rlFail "Cannot decode the protected header of '$2'"
+        return 1
+    fi
+    rlRun "grep -q \"$1\" '${TmpDir:-/tmp}/grep_b64.hdr'" 0 \
+        "Protected header of '$2' should contain '$1'" \
+        || cat "${TmpDir:-/tmp}/grep_b64.hdr"
 }
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
