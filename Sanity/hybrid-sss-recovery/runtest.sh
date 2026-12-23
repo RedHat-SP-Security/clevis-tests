@@ -159,6 +159,7 @@ rlJournalStart
         stop_tang_http "${PORT_B}"
         if clevis decrypt < "${TMP_DIR}/sss-t1.jwe" > "${TMP_DIR}/sss-t1.out" 2> "${TMP_DIR}/sss-t1.err"; then
             rlPass "The t=1 policy decrypts with server B down"
+            rlRun "cmp -s '${TMP_DIR}/sss-plain' '${TMP_DIR}/sss-t1.out'" 0 "Outage recovery plaintext matches (server B down)"
         else
             rlFail "The t=1 policy did not decrypt with server B down"
             rlLogInfo "Decrypt error: $(<"${TMP_DIR}/sss-t1.err")"
@@ -168,6 +169,7 @@ rlJournalStart
         stop_tang_http "${PORT_A}"
         if clevis decrypt < "${TMP_DIR}/sss-t1.jwe" > "${TMP_DIR}/sss-t1.out" 2> "${TMP_DIR}/sss-t1.err"; then
             rlPass "The t=1 policy decrypts with server A down"
+            rlRun "cmp -s '${TMP_DIR}/sss-plain' '${TMP_DIR}/sss-t1.out'" 0 "Outage recovery plaintext matches (server A down)"
         else
             rlFail "The t=1 policy did not decrypt with server A down"
             rlLogInfo "Decrypt error: $(<"${TMP_DIR}/sss-t1.err")"
@@ -269,10 +271,20 @@ rlJournalStart
         rlRun "jq -e '.clevis.\"tang-pqc\".adv != null' '${TMP_DIR}/legacy-hdr.json'" 0 "The legacy binding stores the advertisement"
         rlAssertEquals "The legacy binding is still hybrid" "${KEM_ALG}" "$(jq -r '.clevis."tang-pqc".alg // empty' "${TMP_DIR}/legacy-hdr.json")"
         rlAssertEquals "The legacy binding carries ECMR and KEM thumbprints" "true" "$(jq -r '.kid and .kem_kid' "${TMP_DIR}/legacy-hdr.json")"
+        LEGACY_KID="$(jq -r '.kid // empty' "${TMP_DIR}/legacy-hdr.json")"
+        LEGACY_KEM_KID="$(jq -r '.kem_kid // empty' "${TMP_DIR}/legacy-hdr.json")"
+
+        # The stored advertisement must be what unlocks the volume: with
+        # /adv and /adv-kem blocked, a client that ignored the stored
+        # advertisement and fetched a fresh one could not recover, and
+        # any advertisement fetch shows in the proxy events.
+        printf 'block-adv,block-adv-kem\n' > "${TANG_PROXY_MODE_FILE}"
+        : > "${TANG_PROXY_EVENTS}"
+        rlRun "clevis luks unlock -d '${MIG_DEVICE}' -n '${MAPPER_PREFIX}-legacy'" 0 "The legacy binding unlocks from its stored advertisement alone"
+        rlRun "cryptsetup close '${MAPPER_PREFIX}-legacy'" 0 "Close the legacy mapper"
+        rlRun "grep -Eq '^GET /adv' '${TANG_PROXY_EVENTS}'" 1-255 "No advertisement was fetched during the stored-advertisement unlock"
 
         printf 'passthrough\n' > "${TANG_PROXY_MODE_FILE}"
-        rlRun "clevis luks unlock -d '${MIG_DEVICE}' -n '${MAPPER_PREFIX}-legacy'" 0 "The legacy binding unlocks before the migration"
-        rlRun "cryptsetup close '${MAPPER_PREFIX}-legacy'" 0 "Close the legacy mapper"
 
         MIG_SLOT="$(clevis luks list -d "${MIG_DEVICE}" | head -1 | cut -d: -f1 | tr -d ' ')"
         rlAssertNotEquals "The migration slot was discovered" "" "${MIG_SLOT:-}"
@@ -283,6 +295,10 @@ rlJournalStart
         rlRun "jq -e '.clevis.\"tang-pqc\".adv == null' '${TMP_DIR}/regen-hdr.json'" 0 "The migrated binding no longer stores the advertisement"
         rlAssertEquals "The migrated binding stays hybrid" "${KEM_ALG}" "$(jq -r '.clevis."tang-pqc".alg // empty' "${TMP_DIR}/regen-hdr.json")"
         rlAssertEquals "The migrated binding carries ECMR and KEM thumbprints" "true" "$(jq -r '.kid and .kem_kid' "${TMP_DIR}/regen-hdr.json")"
+        rlAssertEquals "The migration preserves the ECMR key identity" \
+            "${LEGACY_KID}" "$(jq -r '.kid // empty' "${TMP_DIR}/regen-hdr.json")"
+        rlAssertEquals "The migration preserves the KEM key identity" \
+            "${LEGACY_KEM_KID}" "$(jq -r '.kem_kid // empty' "${TMP_DIR}/regen-hdr.json")"
 
         rlRun "clevis luks unlock -d '${MIG_DEVICE}' -n '${MAPPER_PREFIX}-regen'" 0 "The migrated binding unlocks"
         rlRun "cryptsetup close '${MAPPER_PREFIX}-regen'" 0 "Close the migrated mapper"
