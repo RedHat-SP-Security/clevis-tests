@@ -95,8 +95,11 @@ rlJournalStart
     rlRun "gen_tls_cert ${CRYPTO_ALG} 'server.key' 'server.crt' ${TANG_IP}" 0 "Generate TLS certificate"
     rlRun "mkdir -p tangd/db"
     gen_tang_keys "tangd/db"
-    # Start Tang using the socat utility and capture the port it's running on
-    TANG_PORT=$(start_tang_fn "tangd/db")
+    # Start Tang with a request log: tangd records every request it
+    # serves, so a snapshot of the log taken right after the VM boots
+    # proves which endpoints early-boot unlocking contacted.
+    TANG_LOG="$(pwd)/tangd-boot.log"
+    TANG_PORT=$(start_tang_fn "tangd/db" "" "${TANG_LOG}")
     rlLog "Port: ${TANG_PORT}"
     rlLog "IP: ${TANG_IP}"
     # Verify Tang is responsive over TLS on the new dynamic port
@@ -235,6 +238,13 @@ EOF
       rlRun "vmWaitByAddr ${ADDR}" \
         || rlDie "Cannot continue without VM responding"
 
+      # Snapshot the Tang request log: everything it holds so far was
+      # served during provisioning and early boot, before any post-boot
+      # assertion contacts the server. Early-boot unlocking happens in
+      # the initramfs, before sshd starts, so the snapshot bounds the
+      # boot window exactly.
+      rlRun "cp '${TANG_LOG}' '${TANG_LOG}.boot'" 0 "Snapshot the early-boot Tang request log"
+
       if rlIsRHELLike '>=10'; then
         rlRun "vmCmd ${ADDR} journalctl -b | grep \"Finished systemd-cryptsetup\""
       else
@@ -253,20 +263,25 @@ EOF
       fi
 
       # The VM snippet marks whether the hybrid tang-pqc binding was
-      # bound, attempted-but-failed, or skipped (pin or hybrid server
-      # unavailable). Boot-time unlock cannot be attributed to a single
-      # token -- cryptsetup activates the device with the first token
-      # that succeeds -- so the hybrid assertions combine the marker,
-      # per-device binding presence, a live recovery of the hybrid
-      # slot's passphrase in the booted VM, and the early-boot unlock
-      # having finished without a password prompt.
+      # bound, attempted-but-failed, interrupted, or skipped (pin or
+      # hybrid server unavailable). Early-boot attribution comes from
+      # the Tang request-log snapshot: /rec-kem is the hybrid pin's
+      # recovery endpoint and is never contacted during provisioning
+      # (binding only uses /adv, /adv-kem and /version), so a POST
+      # /rec-kem in the snapshot is the hybrid token unlocking during
+      # early boot. The live recovery of the hybrid slot's passphrase
+      # additionally proves the binding works in the booted VM.
       if vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-bound" >/dev/null 2>&1; then
+        rlRun "grep -Eq 'POST /rec-kem' '${TANG_LOG}.boot'" 0 \
+          "The hybrid tang-pqc token ran its KEM recovery during early boot"
         rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do slot=\$(clevis luks list -d \"\$dev\" | grep -E \":[[:space:]]+tang-pqc([[:space:]]|\$)\" | head -1 | cut -d: -f1 | tr -d \" \"); [ -n \"\$slot\" ] || exit 1; clevis luks pass -d \"\$dev\" -s \"\$slot\" >/dev/null || exit 1; echo \"\$dev: hybrid slot \$slot recovered\"; done'" 0 \
           "The hybrid tang-pqc binding recovers its slot passphrase in the booted VM"
         rlRun "vmCmd ${ADDR} 'journalctl -b | grep -Ec \"Finished systemd-cryptsetup|Finished Cryptography Setup\"'" 0 \
           "Early-boot unlock finished with the hybrid binding present"
       elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-failed" >/dev/null 2>&1; then
         rlFail "The hybrid tang-pqc boot binding was attempted but did not complete on every LUKS device"
+      elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-in-progress" >/dev/null 2>&1; then
+        rlFail "The hybrid tang-pqc boot binding was interrupted before reaching a terminal outcome"
       else
         rlLogInfo "No hybrid tang-pqc binding in the VM (pin or hybrid Tang server unavailable) - skipping hybrid boot assertions"
       fi

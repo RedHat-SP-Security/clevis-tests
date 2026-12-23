@@ -166,8 +166,11 @@ gen_tang_cache() {
 }
 
 # Starts the tangd process reliably and saves its PID for cleanup.
+# The optional third argument names a log file capturing tangd's
+# request log (default: none) -- useful to prove which endpoints a
+# client contacted during a bounded time window.
 start_tang_fn() {
-    local i= cache="$1" port="$2"
+    local i= cache="$1" port="$2" log_file="${3:-/dev/null}"
     if [ -z "$port" ]; then
         for i in {8000..8999}; do
             # Use 'ss' for a more reliable check of listening ports
@@ -180,10 +183,10 @@ start_tang_fn() {
     if [ -z "$port" ]; then
         rlLogFatal "no free port found for tangd"; return 1
     fi
-    
+
     # Added 'reuseaddr' to solve the TIME_WAIT issue
     nohup socat "openssl-listen:$port,fork,reuseaddr,cert=server.crt,key=server.key,verify=0" \
-        exec:"/usr/libexec/tangd $cache" >/dev/null &
+        exec:"/usr/libexec/tangd $cache" >"${log_file}" 2>&1 &
 
 
     local pid=$!
@@ -465,8 +468,13 @@ hybrid_tang_pqc_gate() {
 
     HYBRID_AVAILABLE=false
 
-    # The client and jose checks are independent of the server probe.
+    # PQC_HYBRID_REQUIRED=1 (set by the PQC plans) flips the gate from
+    # fail-open to fail-closed: a run whose stack cannot exercise the
+    # hybrid phases must go red instead of silently skipping them.
+    # Ordinary (non-PQC) runs keep the legitimate-skip semantics.
     if ! command -v clevis-encrypt-tang-pqc >/dev/null 2>&1 || ! tang_has_kem; then
+        [ "${PQC_HYBRID_REQUIRED:-0}" = "1" ] \
+            && rlFail "PQC hybrid coverage is mandatory for this run (PQC_HYBRID_REQUIRED=1) but the clevis tang-pqc pin or jose ML-KEM-768 support is missing"
         ${HYBRID_AVAILABLE} || rlLogInfo "Hybrid tang-pqc phases will not run: PQC client or jose not available"
         return 1
     fi
@@ -493,6 +501,9 @@ hybrid_tang_pqc_gate() {
         rlFail "tang /version returned HTTP ${version_http}: expected 200 (PQC) or 404 (pre-PQC)"
     fi
 
+    if [ "${PQC_HYBRID_REQUIRED:-0}" = "1" ] && ! ${HYBRID_AVAILABLE}; then
+        rlFail "PQC hybrid coverage is mandatory for this run (PQC_HYBRID_REQUIRED=1) but the tang server does not provide hybrid recovery"
+    fi
     ${HYBRID_AVAILABLE} || rlLogInfo "Hybrid tang-pqc phases will not run: tang server not PQC-capable"
     ${HYBRID_AVAILABLE}
 }

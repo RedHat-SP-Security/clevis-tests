@@ -71,6 +71,11 @@ EOF
        && command -v clevis-encrypt-tang-pqc >/dev/null 2>&1 \
        && curl -sfg "https://${TANG_SERVER}/version" 2>/dev/null \
           | grep -Eq '"hybrid_recovery" *: *true'; then
+      # The in-progress marker lets the host distinguish a genuine
+      # skip from a run interrupted between the first device bind and
+      # the terminal marker: a dangling in-progress marker fails the
+      # test instead of passing as a skip.
+      touch /root/hybrid-tang-pqc-in-progress
       bound=yes
       for dev in $(blkid -t TYPE=crypto_LUKS -o device); do
         attempts=0
@@ -80,6 +85,7 @@ EOF
           sleep 0.1
         done
       done
+      rm -f /root/hybrid-tang-pqc-in-progress
       if [ -n "${bound}" ]; then
         touch /root/hybrid-tang-pqc-bound
         echo "hybrid tang-pqc boot binding: bound"
