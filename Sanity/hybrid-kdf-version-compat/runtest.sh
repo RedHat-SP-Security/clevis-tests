@@ -3,14 +3,6 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #
 #   runtest.sh of /CoreOS/clevis/Sanity/hybrid-kdf-version-compat
-#   Description: T4.2 backward-compatibility coverage for the hybrid
-#                tang-pqc pin. The KDF is the principal compatibility
-#                risk: a KDF dispatch bug silently derives the wrong
-#                disk key, leaving the disk permanently locked with no
-#                error to diagnose. Verifies that bindings created under
-#                one protocol/KDF version stay recoverable, that
-#                mixed-version bindings coexist, and that KDF
-#                mismatches fail loudly instead of deriving a wrong key.
 #   Author: Adam Prikryl <aprikryl@redhat.com>
 #
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -36,22 +28,10 @@
 . /usr/share/beakerlib/beakerlib.sh || exit 1
 
 KEM_ALG="ML-KEM-768"
-# A KEM algorithm the client accepts as well-formed but the running
-# tang does not offer: a binding whose stored algorithm disagrees with
-# the server key must abort recovery (possible downgrade), never
-# silently continue with either algorithm.
 FOREIGN_KEM_ALG="ML-KEM-1024"
-# Protocol version of the merged /rec-kem recovery protocol.
 KEM_VER="hybrid-v1"
-# Port the frozen-fixture tang server must listen on. The fixture
-# binding bakes http://localhost:<port> into its protected header and
-# the protected header is the JWE AAD, so the URL can never be
-# rewritten after generation: the test must serve the fixture keys on
-# exactly this port.
 FIXTURE_TANG_PORT=45190
-# Passphrase shared by all temporary LUKS2 images; written to a key
-# file once so luksFormat and "clevis luks bind -k" always use
-# identical key bytes.
+
 LUKS_PASSPHRASE="pqc-test-passphrase"
 TMP_DIR=""
 TANG_DB=""
@@ -174,6 +154,7 @@ unlock_must_fail() { # DEVICE MAPPER OUT_FILE
     rlPass "Unlock failed as expected"
     rlRun "cryptsetup status '${mapper}'" 1-255 "No mapper remains after the failed unlock"
     rlAssertGreater "Failed unlock produced an error message" "$(wc -c < "${out}")" 0
+    rlLogInfo "Failed unlock output: $(<"${out}")"
     return 0
 }
 
@@ -201,7 +182,7 @@ assert_passphrase_still_opens() { # DEVICE MAPPER
 rlJournalStart
     rlPhaseStartSetup
         rlRun ". ../../TestHelpers/utils.sh" 0 "Load shared Tang helpers"
-        for command in clevis clevis-luks-bind clevis-encrypt-tang-pqc clevis-decrypt jose curl jq python3 cryptsetup socat fuser; do
+        for command in clevis clevis-luks-bind clevis-luks-pass clevis-encrypt-tang-pqc clevis-decrypt jose curl jq python3 cryptsetup socat fuser; do
             if ! command -v "${command}" >/dev/null 2>&1; then
                 rlDie "Required T4.2 command '${command}' is missing; install the production Clevis PQC package and test dependencies"
             fi
@@ -218,13 +199,8 @@ rlJournalStart
         rlRun "mkdir -p '${TANG_DB}'" 0 "Create temporary Tang key database"
         printf '%s\n' "${LUKS_PASSPHRASE}" > "${TMP_DIR}/luks.pass"
 
-        # Shared helper from TestHelpers/utils.sh: generates the sig and
-        # exc keys plus the ML-KEM-768 key; --require-kem fails the test
-        # when the installed jose cannot provide hybrid keys.
         gen_tang_keys --require-kem "${TANG_DB}" || rlDie "T4.2 requires a jose build with ML-KEM-768 support"
-        # Called directly (not in a command substitution) so the PID
-        # bookkeeping in stop_tang_http keeps working; the port also
-        # lands in the global TANG_HTTP_PORT.
+
         start_tang_http "${TANG_DB}" "" "${TMP_DIR}/tang.log" || rlDie "Temporary Tang server did not start"
         TANG_PORT="${TANG_HTTP_PORT}"
         TANG_URL="http://localhost:${TANG_PORT}"
@@ -306,9 +282,20 @@ rlJournalStart
             || rlFail "No hybrid tang-pqc token found on the mixed volume"
         rlAssertNotEquals "The two bindings use separate tokens" "${TOK_CLASSICAL}" "${TOK_HYBRID}"
 
-        rlRun "cryptsetup open --token-id '${TOK_CLASSICAL}' --token-only -q '${MIX_DEVICE}' '${MAPPER_PREFIX}-mixed-ec' </dev/null" 0 "The classical slot unlocks through its own token"
+        # clevis installs no libcryptsetup token handler, so
+        # `cryptsetup open --token-id' cannot process clevis tokens;
+        # the supported per-slot recovery path is `clevis luks pass',
+        # which decrypts one slot's binding into the passphrase that
+        # activates the volume.
+        SLOT_CLASSICAL="$(grep -E '^[[:space:]]*[0-9]+:[[:space:]]+tang([[:space:]]|$)' "${TMP_DIR}/mixed-list.txt" | head -1 | sed 's/^[[:space:]]*\([0-9]*\):.*/\1/')"
+        SLOT_HYBRID="$(grep -E '^[[:space:]]*[0-9]+:[[:space:]]+tang-pqc([[:space:]]|$)' "${TMP_DIR}/mixed-list.txt" | head -1 | sed 's/^[[:space:]]*\([0-9]*\):.*/\1/')"
+        rlAssertNotEquals "The two bindings use separate slots" "${SLOT_CLASSICAL}" "${SLOT_HYBRID}"
+
+        rlRun "clevis luks pass -d '${MIX_DEVICE}' -s '${SLOT_CLASSICAL}' > '${TMP_DIR}/mixed-ec.key'" 0 "Recover the classical slot passphrase on its own"
+        rlRun "cryptsetup open --key-file '${TMP_DIR}/mixed-ec.key' '${MIX_DEVICE}' '${MAPPER_PREFIX}-mixed-ec'" 0 "The classical slot unlocks on its own"
         rlRun "cryptsetup close '${MAPPER_PREFIX}-mixed-ec'" 0 "Close the classical mapper"
-        rlRun "cryptsetup open --token-id '${TOK_HYBRID}' --token-only -q '${MIX_DEVICE}' '${MAPPER_PREFIX}-mixed-kem' </dev/null" 0 "The hybrid slot unlocks through its own token"
+        rlRun "clevis luks pass -d '${MIX_DEVICE}' -s '${SLOT_HYBRID}' > '${TMP_DIR}/mixed-kem.key'" 0 "Recover the hybrid slot passphrase on its own"
+        rlRun "cryptsetup open --key-file '${TMP_DIR}/mixed-kem.key' '${MIX_DEVICE}' '${MAPPER_PREFIX}-mixed-kem'" 0 "The hybrid slot unlocks on its own"
         rlRun "cryptsetup close '${MAPPER_PREFIX}-mixed-kem'" 0 "Close the hybrid mapper"
         rlRun "clevis luks unlock -d '${MIX_DEVICE}' -n '${MAPPER_PREFIX}-mixed-all'" 0 "Whole-volume unlock succeeds with both bindings present"
         rlRun "cryptsetup close '${MAPPER_PREFIX}-mixed-all'" 0 "Close the whole-volume mapper"
@@ -402,7 +389,11 @@ rlJournalStart
         import_token_jwe "${MARKER_DEVICE}" "${TOK_MARKER}" "${TMP_DIR}/marker-kid.jwe"
         rlRun "cryptsetup luksHeaderBackup '${MARKER_DEVICE}' --header-backup-file '${TMP_DIR}/marker-kid-before.bin'" 0 "Back up LUKS header after the kem_kid tampering"
         unlock_must_fail "${MARKER_DEVICE}" "${MAPPER_PREFIX}-marker" "${TMP_DIR}/marker-kid-unlock.out"
-        rlRun "grep -qi 'kem_kid' '${TMP_DIR}/marker-kid-unlock.out'" 0 "The error identifies the KEM key substitution"
+        # The tampered thumbprint makes the client fetch /adv-kem with
+        # an unknown kid (HTTP error) or fetch an advertisement that
+        # lacks the tampered key (substitution error): both identify
+        # the KEM key, neither is a silent wrong key.
+        rlRun "grep -Eqi 'adv-kem|key substitution' '${TMP_DIR}/marker-kid-unlock.out'" 0 "The error identifies the tampered KEM key"
         assert_header_unchanged "${MARKER_DEVICE}" "${TMP_DIR}/marker-kid-before.bin"
         assert_passphrase_still_opens "${MARKER_DEVICE}" "${MAPPER_PREFIX}-marker"
 
