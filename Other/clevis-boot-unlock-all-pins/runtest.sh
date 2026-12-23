@@ -101,6 +101,16 @@ rlJournalStart
     rlLog "IP: ${TANG_IP}"
     # Verify Tang is responsive over TLS on the new dynamic port
     rlRun "curl -k https://$TANG_IP:$TANG_PORT/adv" 0 "Verify Tang is responsive"
+
+    # When the host jose can provide ML-KEM-768, the Tang server also
+    # serves the KEM advertisement and the VM snippet can add a hybrid
+    # tang-pqc boot binding. The thumbprint pins the VM-side binding to
+    # this server's signing key.
+    TANG_PQC_THP=""
+    if tang_has_kem; then
+        TANG_PQC_THP="$(jose jwk thp -i tangd/db/sig.jwk)"
+    fi
+    rlLogInfo "TANG_PQC_THP: ${TANG_PQC_THP:-<unset> - the hybrid boot binding will be skipped}"
 : <<'EOF'
 #TODO
 #PKCS11 setup
@@ -167,6 +177,11 @@ EOF
     rlLog "Address of tang server: $TANG_SERVER"
     CERT_PATH=$(pwd)/server.crt
 
+    # Forwarded to the VM snippet only when the hybrid stack is present;
+    # an empty value keeps the -v flag out of the 10mt invocation.
+    _v_pqc=""
+    [ -n "${TANG_PQC_THP}" ] && _v_pqc="-v TANG_PQC_THP=${TANG_PQC_THP}"
+
     # Retry and fallback logic for VM creation to handle transient
     # compose mirror infrastructure failures.
     _MAX_RETRIES=3
@@ -177,7 +192,7 @@ EOF
       rlLogInfo "Creating VM with SYSTEM='${SYSTEM}' (attempt ${_attempt}/${_MAX_RETRIES})"
       VM_ID="$(10mt -z -s ${SYSTEM} -k ~/.ssh/id_rsa.pub -a "${ADDR}" \
         -t -x clevis-boot-unlock-all-pins \
-        -v TANG_SERVER=${TANG_SERVER} -f $CERT_PATH)"
+        -v TANG_SERVER=${TANG_SERVER} ${_v_pqc} -f $CERT_PATH)"
       [ -n "${VM_ID}" ] && break
       VM_ID=""
       [ "${_attempt}" -lt "${_MAX_RETRIES}" ] \
@@ -193,7 +208,7 @@ EOF
           rlLogInfo "Creating VM with SYSTEM='${_system_base}' (attempt ${_attempt}/${_MAX_RETRIES})"
           VM_ID="$(10mt -z -s ${_system_base} -k ~/.ssh/id_rsa.pub -a "${ADDR}" \
             -t -x clevis-boot-unlock-all-pins \
-            -v TANG_SERVER=${TANG_SERVER} -f $CERT_PATH)"
+            -v TANG_SERVER=${TANG_SERVER} ${_v_pqc} -f $CERT_PATH)"
           [ -n "${VM_ID}" ] && break
           VM_ID=""
           [ "${_attempt}" -lt "${_MAX_RETRIES}" ] \
@@ -229,9 +244,23 @@ EOF
 
       # ensures clevis waits for network before contacting the Tang server.
       # The observable proof is the absence of "Error communicating" messages.
+      # The count is 2 on plain composes (sss + standalone tang) and 3
+      # when the hybrid tang-pqc boot binding was added, hence -ge.
       if rlIsRHELLike '>=10.3'; then
-        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do count=\$(clevis luks list -d \"\$dev\" | grep -Ec \"tang\"); echo \"\$dev: \$count Tang bindings\"; test \"\$count\" -eq 2 || exit 1; done'" 0 \
-          "Verify two standalone Tang bindings per LUKS device"
+        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do count=\$(clevis luks list -d \"\$dev\" | grep -Ec \"tang\"); echo \"\$dev: \$count Tang bindings\"; test \"\$count\" -ge 2 || exit 1; done'" 0 \
+          "Verify the Tang bindings per LUKS device"
+      fi
+
+      # When the VM snippet bound the hybrid tang-pqc pin, prove the
+      # binding is present and that early-boot unlocking worked with it:
+      # the device activated without any password prompt during this boot.
+      if vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-bound" >/dev/null 2>&1; then
+        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do count=\$(clevis luks list -d \"\$dev\" | grep -Ec \"tang-pqc\"); echo \"\$dev: \$count hybrid bindings\"; test \"\$count\" -ge 1 || exit 1; done'" 0 \
+          "Verify the hybrid tang-pqc binding on every LUKS device"
+        rlRun "vmCmd ${ADDR} 'journalctl -b | grep -Ec \"Finished systemd-cryptsetup|Finished Cryptography Setup\"'" 0 \
+          "Early-boot unlock finished with the hybrid binding present"
+      else
+        rlLogInfo "No hybrid tang-pqc binding in the VM (pin or hybrid Tang server unavailable) - skipping hybrid boot assertions"
       fi
 
       # Now we setup any extra VM repos.

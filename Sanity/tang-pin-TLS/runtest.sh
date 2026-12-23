@@ -67,6 +67,13 @@ rlJournalStart
             gen_tang_keys "tangd/db"
             port=$(start_tang_fn "tangd/db")
         fi
+
+        # The hybrid tang-pqc phase needs the full PQC stack: the client
+        # (clevis-encrypt-tang-pqc), jose with ML-KEM-768, and a tang
+        # server that reports hybrid_recovery over TLS. The certificate
+        # is already trusted system-wide, so the gate probe needs no
+        # extra flags.
+        hybrid_tang_pqc_gate "https://localhost:$port"
     rlPhaseEnd
 
     rlPhaseStart FAIL "clevis encrypt, confirmed interactively (HTTPS)"
@@ -81,7 +88,7 @@ rlJournalStart
             wait
 CLEVIS_END
         rlAssert0 "expect spawning clevis" $?
-        grep_b64 "https:" enc
+        rlRun "jose jwe fmt -i- < enc | jose fmt -j- -Og protected -u- | jose b64 dec -i- | grep -q 'https://localhost:$port'" 0 "The binding stores the https URL"
         rlRun "clevis decrypt < enc > plain2"
         rlAssertNotDiffer plain plain2
         rm -f plain enc plain2
@@ -91,11 +98,24 @@ CLEVIS_END
         rlRun "thp=\$(jose jwk thp -i tangd/db/sig.jwk)"
         echo -n "testing data string" > plain
         rlRun "clevis encrypt tang '{ \"url\": \"https://localhost:$port\", \"thp\": \"$thp\" }' < plain > enc"
-        grep_b64 "https:" enc
+        rlRun "jose jwe fmt -i- < enc | jose fmt -j- -Og protected -u- | jose b64 dec -i- | grep -q 'https://localhost:$port'" 0 "The binding stores the https URL"
         rlRun "clevis decrypt < enc > plain2"
         rlAssertNotDiffer plain plain2
         rm -f adv plain enc plain2
     rlPhaseEnd
+
+    if ${HYBRID_AVAILABLE}; then
+    rlPhaseStart FAIL "hybrid tang-pqc pin over TLS (HTTPS)"
+        rlRun "thp=\$(jose jwk thp -i tangd/db/sig.jwk)"
+        echo -n "hybrid testing data string" > plain
+        rlRun "clevis encrypt tang-pqc '{ \"url\": \"https://localhost:$port\", \"thp\": \"$thp\", \"alg\": \"ML-KEM-768\" }' < plain > enc" \
+            0 "Encrypt with the hybrid tang-pqc pin over TLS"
+        rlRun "jose jwe fmt -i- < enc | jose fmt -j- -Og protected -u- | jose b64 dec -i- | grep -q 'https://localhost:$port'" 0 "The binding stores the https URL"
+        rlRun "clevis decrypt < enc > plain2" 0 "Decrypt the hybrid binding over TLS"
+        rlAssertNotDiffer plain plain2
+        rm -f plain enc plain2
+    rlPhaseEnd
+    fi
 
   fi # SKIP_TEST
 

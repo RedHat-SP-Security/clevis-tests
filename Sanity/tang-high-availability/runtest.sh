@@ -55,19 +55,41 @@ rlJournalStart
             rlRun "cp -a tangd/cache/* tangd/cache2"
             start_tang_http "tangd/cache" && port="$TANG_HTTP_PORT"
         fi
+
+        # The hybrid tang-pqc phase needs the full PQC stack (the client,
+        # jose with ML-KEM-768 and a hybrid-capable tang); without it the
+        # phase below is not started at all.
+        hybrid_tang_pqc_gate "http://localhost:$port"
     rlPhaseEnd
 
     rlPhaseStart FAIL "clevis encrypt using first server, decrypt using second"
         rlRun "curl -sS -o adv.json \"http://localhost:$port/adv\""
         echo -n "testing data string" > plain
         rlRun "clevis encrypt tang '{ \"url\": \"http://localhost:$port\", \"adv\": \"adv.json\" }' < plain > enc"
-        grep_b64 "http:" enc
+        rlRun "jose jwe fmt -i- < enc | jose fmt -j- -Og protected -u- | jose b64 dec -i- | grep -q 'http://localhost:$port'" 0 "The binding stores the http URL"
         rlRun "stop_tang_http '$port'" 0 "Stop first Tang server"
         start_tang_http "tangd/cache2" "$port" && port="$TANG_HTTP_PORT"
         rlRun "clevis decrypt < enc > plain2"
         rlAssertNotDiffer plain plain2
         rm -f adv plain enc plain2
     rlPhaseEnd
+
+    if ${HYBRID_AVAILABLE}; then
+    rlPhaseStart FAIL "clevis encrypt tang-pqc using first server, decrypt using second"
+        # The sig key location depends on the tang layout (legacy db or
+        # direct-served cache); either way both servers share it.
+        thp="$(jose jwk thp -i tangd/cache/sig.jwk 2>/dev/null || jose jwk thp -i tangd/db/sig.jwk)"
+        echo -n "hybrid testing data string" > plain
+        rlRun "clevis encrypt tang-pqc '{ \"url\": \"http://localhost:$port\", \"thp\": \"${thp}\", \"alg\": \"ML-KEM-768\" }' < plain > enc" \
+            0 "Encrypt with the hybrid tang-pqc pin against the first server"
+        rlRun "jose jwe fmt -i- < enc | jose fmt -j- -Og protected -u- | jose b64 dec -i- | grep -q 'http://localhost:$port'" 0 "The binding stores the http URL"
+        rlRun "stop_tang_http '$port'" 0 "Stop first Tang server"
+        start_tang_http "tangd/cache2" "$port" && port="$TANG_HTTP_PORT"
+        rlRun "clevis decrypt < enc > plain2" 0 "Decrypt the hybrid binding against the second server"
+        rlAssertNotDiffer plain plain2
+        rm -f plain enc plain2
+    rlPhaseEnd
+    fi
 
     rlPhaseStartCleanup
         rlRun "stop_tang_http '$port'" 0 "Stop Tang server"

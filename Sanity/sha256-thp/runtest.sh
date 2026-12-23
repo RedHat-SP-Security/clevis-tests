@@ -47,6 +47,7 @@ ENC_DATA='eyJhbGciOiJFQ0RILUVTIiwiY2xldmlzIjp7InBpbiI6InRhbmciLCJ0YW5nIjp7ImFkdi
 rlJournalStart
     rlPhaseStartSetup
         rlRun "rpm -q clevis || which clevis" 0 "Checking for the presence of clevis rpm" || rlDie "cannot continue"
+        rlRun ". ../../TestHelpers/utils.sh" || rlDie "cannot import function script"
 
         # Check if we have the expected minimum version.
         if packageVersion=$(rpm -q ${PACKAGE} --qf '%{name}-%{version}-%{release}\n' 2>/dev/null); then
@@ -68,7 +69,18 @@ rlJournalStart
         rlRun "echo '${SIG}' > /var/db/tang/sig.jwk"
         rlRun "echo '${EXC}' > /var/db/tang/exc.jwk"
 
+        # The ML-KEM-768 key needs a PQC-capable jose; the hybrid phase
+        # below is not started without it.
+        if tang_has_kem; then
+            rlRun "jose jwk gen -i '{\"alg\":\"ML-KEM-768\"}' -o /var/db/tang/kem.jwk" 0 "Add the ML-KEM-768 key"
+        fi
+
         rlRun "rlServiceStart tangd.socket"
+
+        # The hybrid tang-pqc phase needs the full PQC stack: the client,
+        # jose with ML-KEM-768 and a tang server that reports
+        # hybrid_recovery.
+        hybrid_tang_pqc_gate "http://localhost"
     rlPhaseEnd
 
     rlPhaseStartTest "Make sure encrypt-ed data uses SHA-1 thumbprints"
@@ -107,6 +119,22 @@ rlJournalStart
             rlAssertEquals "Check that kid matches exc SHA-256 thumbprint" "${kid}" "${EXC_S256_THP}"
         fi
     rlPhaseEnd
+
+    if ${HYBRID_AVAILABLE}; then
+    rlPhaseStartTest "Make sure the hybrid binding pins SHA-256 thumbprints for both key types"
+        cfgpqc=$(printf '{"url":"http://localhost","thp":"%s","alg":"ML-KEM-768"}' "${SIG_S256_THP}")
+        rlRun "enc=\$(printf '%s' '${DATA}' | clevis encrypt tang-pqc '${cfgpqc}')"
+        rlRun "hdr=\$(printf '%s' \"\${enc}\" | cut -d'.' -f1 | jose b64 dec -i-)"
+        rlRun "kid=\$(jose fmt --json=\"\${hdr}\" --object --get kid --string --unquote=-)"
+        rlAssertEquals "Check that kid matches exc SHA-256 thumbprint" "${kid}" "${EXC_S256_THP}"
+        rlRun "kem_kid=\$(jose fmt --json=\"\${hdr}\" --object --get kem_kid --string --unquote=-)"
+        rlRun "kem_thp=\$(jose jwk thp -i /var/db/tang/kem.jwk -a S256)" \
+            0 "Compute the ML-KEM-768 SHA-256 thumbprint"
+        rlAssertEquals "Check that kem_kid matches the ML-KEM SHA-256 thumbprint" "${kem_kid}" "${kem_thp}"
+        rlRun "dec=\$(printf '%s' \"\${enc}\" | clevis decrypt)"
+        rlAssertEquals "Check that decoded data matches" "${dec}" "${DATA}"
+    rlPhaseEnd
+    fi
 
     rlPhaseStartCleanup
         rlRun "rlServiceRestore tangd.socket"

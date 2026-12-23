@@ -2,7 +2,9 @@ summary: verifies sharing keys between tang servers
 description: |
     Verify that data encrypted against one tang server can be decrypted by
     a second tang server sharing the same key material, ensuring high
-    availability of the tang service.
+    availability of the tang service. When the full PQC stack is available,
+    the same high-availability guarantee is verified for a hybrid tang-pqc
+    binding: encrypted against the first server, recovered from the second.
 component:
   - tang
   - clevis

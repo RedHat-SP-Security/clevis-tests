@@ -2,7 +2,9 @@ summary: Test clevis SHA-256 thumbprints
 description: |
     Verify that clevis supports both SHA-1 and SHA-256 tang thumbprints for
     encryption and decryption, can decrypt legacy SHA-1 encoded data, and uses
-    SHA-256 thumbprints for newly encrypted data on RHEL 9+.
+    SHA-256 thumbprints for newly encrypted data on RHEL 9+. When the full PQC
+    stack is available, verify that a hybrid tang-pqc binding pins SHA-256
+    thumbprints for both the ECMR key (kid) and the ML-KEM-768 key (kem_kid).
 test: ./runtest.sh
 recommend:
   - clevis

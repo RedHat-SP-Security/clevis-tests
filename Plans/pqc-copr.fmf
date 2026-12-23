@@ -24,6 +24,9 @@ discover:
 #      - /Sanity/hybrid-kem-no-fallback
       - /Sanity/pin-tang
       - /Sanity/bind-luks
+      - /Sanity/tang-pin-TLS
+      - /Sanity/tang-high-availability
+      - /Sanity/sha256-thp
 
 execute:
   how: tmt
