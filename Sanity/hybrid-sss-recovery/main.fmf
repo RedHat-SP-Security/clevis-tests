@@ -1,0 +1,53 @@
+summary: Verify hybrid SSS recovery with PQC tangs and legacy binding migration
+description: |
+    Test for hybrid key recovery through SSS policies and legacy
+    stored-advertisement binding migration. SSS is where protocol
+    mixing happens implicitly: a single policy can combine classical
+    tang children with hybrid tang-pqc children, so each child must
+    be explicitly typed and must never silently degrade to another
+    recovery path.
+
+    Phases: (1) SSS with two PQC tangs verifies threshold recovery:
+    a t=1 policy decrypts while either server is reachable and a t=2
+    policy requires both; (2) a mixed SSS policy (classical tang +
+    hybrid tang-pqc) is inspected child by child -- each child JWE
+    must carry its own pin marker, the hybrid child must use its KEM
+    recovery path (observable /rec-kem) and must fail when the KEM
+    channel is unavailable instead of degrading to classical ECDH-ES;
+    (3) a legacy stored-advertisement hybrid binding (provisioned
+    against a pre-tang_pub server via the no-tang-pub fault-proxy
+    mode) is migrated with clevis luks regen against a tang_pub-capable
+    server: the stored advertisement is dropped while the hybrid
+    policy (alg, kem_kid) is preserved and the binding still unlocks.
+contact: Adam Prikryl <aprikryl@redhat.com>
+component:
+  - clevis
+  - tang
+  - jose
+test: ./runtest.sh
+framework: beakerlib
+require:
+  - curl
+  - cryptsetup
+  - jose
+  - jq
+  - python3
+  - psmisc
+  - tang
+  - socat
+recommend:
+  - clevis-pin-tang-pqc
+duration: 30m
+enabled: true
+tag:
+  - pqc
+  - hybrid
+  - sss
+  - backward-compat
+  - Tier3
+tier: '3'
+adjust:
+  - enabled: false
+    when: distro < rhel-10.4 or distro < fedora-46 or distro <= centos-stream-10
+    continue: false
+id: 15d507bd-6424-4c7f-aec0-4bee4ba913b4
