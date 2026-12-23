@@ -243,6 +243,13 @@ _tang_http_remember_pid() { # PORT PID — replaces any earlier entry for PORT
         rebuilt="${rebuilt:+${rebuilt} }${entry}"
     done
     _TANG_HTTP_PIDS="${rebuilt:+${rebuilt} }${port}=${pid}"
+    # A listener (re)started on this port supersedes the stopped state.
+    rebuilt=""
+    for entry in $_TANG_HTTP_STOPPED; do
+        [ "${entry}" = "$port" ] && continue
+        rebuilt="${rebuilt:+${rebuilt} }${entry}"
+    done
+    _TANG_HTTP_STOPPED="${rebuilt}"
 }
 
 _tang_http_pid_for() { # PORT -> echoes PID, fails when unknown
@@ -338,6 +345,37 @@ start_tang_http() {
 # for the port (e.g. the starter ran inside a command substitution), it
 # falls back to killing whatever listens on the port, matching the
 # historical fuser-based behavior.
+# Ports whose listener this shell started with start_tang_http and has
+# already stopped. A second stop call for one of these is a no-op:
+# killing whatever happened to rebind the port would be wrong, and the
+# fuser fallback below is only for ports whose listener was never ours
+# (e.g. a starter that ran inside a command substitution).
+_TANG_HTTP_STOPPED=""
+
+# Drops the PID bookkeeping entry for PORT and remembers the port as
+# stopped. Called by stop_tang_http after the listener is stopped, so
+# a second stop call can neither kill a reused PID nor reach the fuser
+# fallback for the port.
+_tang_http_forget() { # PORT
+    local port="$1" entry rebuilt=""
+    for entry in $_TANG_HTTP_PIDS; do
+        [ "${entry%%=*}" = "$port" ] && continue
+        rebuilt="${rebuilt:+${rebuilt} }${entry}"
+    done
+    _TANG_HTTP_PIDS="${rebuilt}"
+    _TANG_HTTP_STOPPED="${_TANG_HTTP_STOPPED:+${_TANG_HTTP_STOPPED} }${port}"
+}
+
+# True when PORT was managed by this shell and its listener already
+# stopped.
+_tang_http_was_stopped() { # PORT
+    local port="$1" entry
+    for entry in $_TANG_HTTP_STOPPED; do
+        [ "${entry}" = "$port" ] && return 0
+    done
+    return 1
+}
+
 stop_tang_http() {
     local port="$1" pid
 
@@ -346,6 +384,17 @@ stop_tang_http() {
             rlRun "kill $pid" 0 "Stopping tangd pid $pid on port $port"
             wait "$pid" 2>/dev/null || :
         fi
+        _tang_http_forget "$port"
+        return 0
+    fi
+
+    if _tang_http_was_stopped "$port"; then
+        # The port was ours and its listener was already stopped; a
+        # repeated stop is a no-op. A listener restarted on this port
+        # from the main shell clears the stopped state and is tracked
+        # normally above; anything else on the port was never ours to
+        # kill, so no fallback ever runs here.
+        rlLogInfo "tangd on port $port was already stopped; ignoring the repeated stop" 1>&2
         return 0
     fi
 
@@ -435,11 +484,37 @@ save_jwe_header() {
     jq -j '.protected' "$1" | jose b64 dec -i- > "$2"
 }
 
-# Asserts that the base64-decoded content of FILE ($2) contains STRING
-# ($1). On failure the decoded content is printed to the test log, which
-# makes payload mismatches easier to diagnose than a bare grep failure.
+# Asserts that the protected header of the compact JWE in FILE ($2)
+# contains STRING ($1). The header is decoded explicitly instead of
+# streaming `jose b64 dec` over the raw file: that old trick relied on
+# jose aborting at the first '.' separator only after the header had
+# been decoded, which no longer holds since jose 16 grew the decode
+# window to 1024 bytes - a JWE smaller than the window produces no
+# output at all before the abort (observed with the small headers of
+# tang_pub-mode bindings, where no advertisement is embedded). On
+# failure the decoded header is printed to the test log, which makes
+# payload mismatches easier to diagnose than a bare grep failure.
+# The decoded header goes to a file created by mktemp (O_CREAT|O_EXCL,
+# mode 0600): a predictable path could be pre-created as a symlink by
+# a local user and would then be truncated by the redirect.
 grep_b64() {
-    rlRun "jose b64 dec -i \"$2\" -O - | grep -q \"$1\"" 0 "File '$2' should contain '$1' when b64-decrypted" || jose b64 dec -i "$2" -O -
+    local hdr hdr_q
+    hdr="$(mktemp "${TmpDir:-/tmp}/grep_b64.XXXXXX")" \
+        || { rlFail "Cannot create a temporary file for grep_b64"; return 1; }
+    if ! jose jwe fmt -i- < "$2" | jose fmt -j- -Og protected -u- \
+            | jose b64 dec -i- > "${hdr}" 2>/dev/null; then
+        rlFail "Cannot decode the protected header of '$2'"
+        rm -f "${hdr}"
+        return 1
+    fi
+    # rlRun evaluates its string as a shell command, so the temp path
+    # is %q-quoted: a TMPDIR whose expansion contains shell syntax can
+    # never close the quoting and change the command's meaning.
+    hdr_q="$(printf '%q' "${hdr}")"
+    rlRun "grep -q \"$1\" ${hdr_q}" 0 \
+        "Protected header of '$2' should contain '$1'" \
+        || cat "${hdr}"
+    rm -f "${hdr}"
 }
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

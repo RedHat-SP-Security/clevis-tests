@@ -103,13 +103,17 @@ CLEVIS_END
     if ${HYBRID_AVAILABLE}; then
         luks_destroy
 
-        # The hybrid phase inspects LUKS2 token metadata, so the device must
-        # be explicitly LUKS2 regardless of the system's default format.
-        rlRun "dd if=/dev/zero of=hybrid-loopfile bs=100M count=1" 0 "Create hybrid test loop file"
-        rlRun "lodev=\$(losetup -f --show hybrid-loopfile)" 0 "Attach hybrid loop device"
-        rlRun "cryptsetup luksFormat --type luks2 --batch-mode --key-file pwfile \"\$lodev\"" 0 "Format hybrid LUKS2 device"
+        rlPhaseStart FAIL "hybrid cryptsetup setup"
+            # The hybrid phase inspects LUKS2 token metadata, so the device
+            # must be explicitly LUKS2 regardless of the system's default
+            # format. luks_destroy removes pwfile, so it is recreated here.
+            rlRun "dd if=/dev/zero of=hybrid-loopfile bs=100M count=1" 0 "Create hybrid test loop file"
+            rlRun "lodev=\$(losetup -f --show hybrid-loopfile)" 0 "Attach hybrid loop device"
+            echo -n redhat123 > pwfile
+            rlRun "cryptsetup luksFormat --type luks2 --batch-mode --key-file pwfile \"\$lodev\"" 0 "Format hybrid LUKS2 device"
+        rlPhaseEnd
 
-    rlPhaseStartTest "clevis bind-luks tang-pqc (hybrid)"
+        rlPhaseStartTest "clevis bind-luks tang-pqc (hybrid)"
         rlRun "clevis luks bind -y -f -k pwfile -d \"$lodev\" tang-pqc '{ \"url\": \"http://localhost:$port\", \"alg\": \"ML-KEM-768\" }'" 0 "Bind LUKS2 with the hybrid tang-pqc pin"
         rlRun "save_clevis_jwe \"$lodev\" hybrid-token.jwe" 0 "Extract the hybrid binding JWE from LUKS2 metadata"
         rlRun "save_jwe_header hybrid-token.jwe hybrid-hdr.json" 0 "Decode the hybrid binding header"
@@ -121,8 +125,10 @@ CLEVIS_END
         rlRun "cryptsetup close clevis-hybrid-bind" 0 "Close the hybrid mapper"
     rlPhaseEnd
 
-        rlRun "losetup -d \"\$lodev\"" 0 "Detach hybrid loop device"
-        rlRun "rm -f hybrid-loopfile" 0 "Remove hybrid loop file"
+        rlPhaseStart FAIL "hybrid cryptsetup destroy"
+            rlRun "losetup -d \"\$lodev\"" 0 "Detach hybrid loop device"
+            rlRun "rm -f hybrid-loopfile" 0 "Remove hybrid loop file"
+        rlPhaseEnd
     fi
 
     rlPhaseStartCleanup
