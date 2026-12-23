@@ -17,6 +17,10 @@ contain several comma-separated modes:
   tamper-tang-pub  replace tang_pub in /rec/<kid> POST responses with the
                    key loaded from the optional fake-key file (simulates
                    a MITM returning a mismatched server key)
+  no-tang-pub      rewrite the /version response so features.tang_pub is
+                   false (a pre-tang_pub server that still supports
+                   hybrid recovery): clevis then provisions bindings in
+                   the legacy stored-advertisement format
 
 Every request is appended to the events file as "METHOD /path" so tests
 can prove which endpoints a client actually contacted.
@@ -104,6 +108,16 @@ class TangFaultProxy(BaseHTTPRequestHandler):
             try:
                 version = json.loads(response_body)
                 version.setdefault("features", {})["hybrid_recovery"] = False
+                response_body = json.dumps(version, separators=(",", ":")).encode()
+            except (TypeError, ValueError):
+                self.send_error(502, "Tang returned invalid JSON from /version")
+                return
+
+        if "no-tang-pub" in modes and self.command == "GET" \
+                and path == "/version":
+            try:
+                version = json.loads(response_body)
+                version.setdefault("features", {})["tang_pub"] = False
                 response_body = json.dumps(version, separators=(",", ":")).encode()
             except (TypeError, ValueError):
                 self.send_error(502, "Tang returned invalid JSON from /version")
