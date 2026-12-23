@@ -1,0 +1,15 @@
+{
+  "protocol": {
+    "kdf_label": "NBDE-HYBRID-v1",
+    "kdf_version_bytes": "00:01",
+    "kem_ver": "hybrid-v1",
+    "suite": "ECMR+ML-KEM-768"
+  },
+  "tang_url": "http://localhost:45190",
+  "created": "2026-12-23T13:50:35Z",
+  "created_with": {
+    "clevis": "clevis-25_pqc-1.el10.x86_64",
+    "jose": "jose-16-1.el10.x86_64",
+    "tang": "tang-16_pqc-2.el10.x86_64"
+  }
+}
