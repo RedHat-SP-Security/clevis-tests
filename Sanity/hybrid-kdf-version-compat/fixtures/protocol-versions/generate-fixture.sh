@@ -78,16 +78,25 @@ tangd="$(command -v tangd 2>/dev/null || true)"
 # check-then-bind race. The lock path is deliberately fixed (never
 # TMPDIR-derived) and shared with the test, so processes running under
 # different TMPDIR values still serialize on the same shared port. The
-# path is predictable, so a planted symlink is refused and the file is
-# opened in append mode, which never truncates an existing file.
+# path is predictable, so the open is hardened: the pre-check refuses
+# an existing non-regular path, the O_RDWR open (<> rather than >>)
+# cannot block on a FIFO swapped in behind the check, and after the
+# open the descriptor is verified to point at exactly the lock path --
+# a symlink swapped in between the check and the open resolves to a
+# different path and is refused. Append mode is not needed: the file
+# is only ever flock()ed, never written.
 LOCK_FILE="/tmp/clevis-fixture-${FIXTURE_PORT}.lock"
-if [ -L "${LOCK_FILE}" ]; then
-    echo "lock path ${LOCK_FILE} is a symlink; refusing to touch it" >&2
+if [ -e "${LOCK_FILE}" ] && [ ! -f "${LOCK_FILE}" ]; then
+    echo "lock path ${LOCK_FILE} exists and is not a regular file; refusing to touch it" >&2
     exit 1
 fi
-exec 9>>"${LOCK_FILE}"
+exec 9<>"${LOCK_FILE}"
 if [ ! -f /proc/self/fd/9 ]; then
     echo "lock path ${LOCK_FILE} is not a regular file" >&2
+    exit 1
+fi
+if [ "$(readlink -f /proc/self/fd/9)" != "${LOCK_FILE}" ]; then
+    echo "lock descriptor resolves to $(readlink -f /proc/self/fd/9) instead of ${LOCK_FILE}; refusing a swapped lock path" >&2
     exit 1
 fi
 # Bounded wait: a stale or maliciously held lock must fail generation
@@ -124,13 +133,17 @@ cleanup() {
         kill "${PID}" 2>/dev/null || :
         wait "${PID}" 2>/dev/null || :
     fi
+    # Catch an orphan from an interruption between starting socat and
+    # recording its PID: match on our unique temporary key database
+    # path, never on the port (which an unrelated process may hold).
+    if [ -n "${TMP}" ]; then
+        pkill -f "tangd ${TMP}/db" 2>/dev/null || :
+        rm -rf "${TMP}"
+    fi
     # if-forms on purpose: a failing '[ ... ] && rm' as the last
     # statement of an EXIT-trap function under 'set -e' would make the
     # whole script exit non-zero even after a successful run (the
     # staging directory is gone once it was published).
-    if [ -n "${TMP}" ]; then
-        rm -rf "${TMP}"
-    fi
     if [ -d "${STAGE}" ]; then
         rm -rf "${STAGE}"
     fi
@@ -182,15 +195,26 @@ curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${FIXTURE_PORT}/ve
 
 # localhost must resolve to OUR server: clevis encrypts against
 # http://localhost:<port>, and the request could be served by a foreign
-# listener on another loopback address. Verify the advertised signing
-# key is the one generated above before encrypting anything.
+# listener on another loopback address. Verify BOTH advertised keys --
+# the signing key and the KEM key -- are the ones generated above
+# before encrypting anything: a server sharing one key but not the
+# other would produce a fixture the committed tang-db cannot decrypt.
 adv_sig="$(curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${FIXTURE_PORT}/adv" \
     | jq -j -r '.payload' | jose b64 dec -i- \
     | jq -c '.keys[] | select(.alg == "ES512")' | head -1)"
-adv_thp="$(printf '%s' "${adv_sig}" | jose jwk thp -i-)"
-own_thp="$(jose jwk thp -i "${STAGE}/tang-db/sig.jwk")"
-if [ -z "${adv_thp}" ] || [ "${adv_thp}" != "${own_thp}" ]; then
-    echo "the tang answering on localhost:${FIXTURE_PORT} is not the generated server (sig thumbprint mismatch)" >&2
+adv_sig_thp="$(printf '%s' "${adv_sig}" | jose jwk thp -i-)"
+own_sig_thp="$(jose jwk thp -i "${STAGE}/tang-db/sig.jwk")"
+if [ -z "${adv_sig_thp}" ] || [ "${adv_sig_thp}" != "${own_sig_thp}" ]; then
+    echo "the tang answering on localhost:${FIXTURE_PORT} does not advertise the generated signing key" >&2
+    exit 1
+fi
+adv_kem="$(curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${FIXTURE_PORT}/adv-kem?alg=${KEM_ALG}" \
+    | jq -j -r '.payload' | jose b64 dec -i- \
+    | jq -c '.keys[]? | select(.alg == "'"${KEM_ALG}"'")' | head -1)"
+adv_kem_thp="$(printf '%s' "${adv_kem}" | jose jwk thp -i-)"
+own_kem_thp="$(jose jwk thp -i "${STAGE}/tang-db/kem.jwk")"
+if [ -z "${adv_kem_thp}" ] || [ "${adv_kem_thp}" != "${own_kem_thp}" ]; then
+    echo "the tang answering on localhost:${FIXTURE_PORT} does not advertise the generated KEM key" >&2
     exit 1
 fi
 
@@ -202,10 +226,12 @@ clevis decrypt < "${STAGE}/binding.jwe" | cmp -s - "${STAGE}/expected.txt" \
     || { echo "round-trip verification of the frozen binding failed" >&2; exit 1; }
 
 # The binding must actually carry the requested protocol version's
-# parameters: its stored KEM algorithm is the persisted protocol marker
-# of the binding (the /rec-kem kem_ver is not persisted in the JWE).
-# A client emitting a different protocol than PROTO_VER must be
-# refused rather than silently labeled.
+# persisted markers: the stored KEM algorithm plus the complete set of
+# v1 header parameters (kid, kem_kid, epk, clevis_kem_ct, ek_digest).
+# The /rec-kem kem_ver itself is not persisted in the JWE, so these
+# persisted markers are the binding-level protocol fingerprint; a
+# client emitting a different shape than PROTO_VER must be refused
+# rather than silently labeled.
 binding_alg="$(jose jwe fmt -i- < "${STAGE}/binding.jwe" \
     | jose fmt -j- -Og protected -u- | jose b64 dec -i- \
     | jose fmt -j- -Og clevis -Og tang-pqc -Og alg -u-)"
@@ -213,6 +239,20 @@ if [ "${binding_alg}" != "${KEM_ALG}" ]; then
     echo "the generated binding uses KEM algorithm '${binding_alg}' instead of the '${KEM_ALG}' required by protocol version ${PROTO_VER}" >&2
     exit 1
 fi
+binding_hdr="$(jose jwe fmt -i- < "${STAGE}/binding.jwe" \
+    | jose fmt -j- -Og protected -u- | jose b64 dec -i-)"
+for marker in kid kem_kid epk; do
+    if ! printf '%s' "${binding_hdr}" | jose fmt -j- -Og "${marker}" -o- >/dev/null 2>&1; then
+        echo "the generated binding lacks the ${marker} header parameter required by protocol version ${PROTO_VER}" >&2
+        exit 1
+    fi
+done
+for marker in clevis_kem_ct ek_digest; do
+    if ! printf '%s' "${binding_hdr}" | jose fmt -j- -Og clevis -Og tang-pqc -Og "${marker}" -o- >/dev/null 2>&1; then
+        echo "the generated binding lacks the clevis.tang-pqc.${marker} field required by protocol version ${PROTO_VER}" >&2
+        exit 1
+    fi
+done
 
 jq -n \
     --arg clevis "$(rpm -q clevis 2>/dev/null || echo unknown)" \

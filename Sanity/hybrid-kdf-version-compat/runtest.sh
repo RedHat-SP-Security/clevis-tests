@@ -196,9 +196,33 @@ assert_passphrase_still_opens() { # DEVICE MAPPER
 rlJournalStart
     rlPhaseStartSetup
         rlRun ". ../../TestHelpers/utils.sh" 0 "Load shared Tang helpers"
-        for command in clevis clevis-luks-bind clevis-luks-pass clevis-encrypt-tang-pqc clevis-decrypt jose curl jq python3 cryptsetup socat fuser; do
+        # Distinct prerequisite classes: the distro tools are declared
+        # in the test's require list, so a missing one is environment
+        # breakage and fails the run. The PQC stack (the tang-pqc pin
+        # ships inside the PQC-enabled clevis build, jose with
+        # ML-KEM-768, hybrid-capable tang) is only expected on PQC
+        # runs: ordinary runs skip the test cleanly, while the PQC
+        # plans set PQC_HYBRID_REQUIRED=1 to make a missing stack a
+        # failure -- hybrid coverage is the point of those runs.
+        for command in jose curl jq python3 cryptsetup socat fuser; do
             if ! command -v "${command}" >/dev/null 2>&1; then
-                rlDie "Required T4.2 command '${command}' is missing; install the production Clevis PQC package and test dependencies"
+                rlDie "Required test command '${command}' is missing; it is declared in the test's require list"
+            fi
+        done
+        pqc_skip_or_die() { # MESSAGE
+            if [ "${PQC_HYBRID_REQUIRED:-0}" = "1" ]; then
+                rlDie "$1"
+            fi
+            rlLogInfo "SKIP: $1"
+            rlLogInfo "Set PQC_HYBRID_REQUIRED=1 (the PQC plans do) to make missing hybrid prerequisites a failure"
+            rlPhaseEnd
+            rlJournalPrintText
+            rlJournalEnd
+            exit 0
+        }
+        for command in clevis clevis-luks-bind clevis-luks-pass clevis-encrypt-tang-pqc clevis-decrypt; do
+            if ! command -v "${command}" >/dev/null 2>&1; then
+                pqc_skip_or_die "Required T4.2 command '${command}' is missing: the full PQC stack is not installed on this host"
             fi
         done
         for package in clevis clevis-luks clevis-pin-tang-pqc tang jose; do
@@ -225,15 +249,17 @@ rlJournalStart
         rlRun "mkdir -p '${TANG_DB}'" 0 "Create temporary Tang key database"
         printf '%s\n' "${LUKS_PASSPHRASE}" > "${TMP_DIR}/luks.pass"
 
-        gen_tang_keys --require-kem "${TANG_DB}" || rlDie "T4.2 requires a jose build with ML-KEM-768 support"
+        gen_tang_keys --require-kem "${TANG_DB}" \
+            || pqc_skip_or_die "The installed jose does not provide ML-KEM-768: the full PQC stack is not available on this host"
 
         start_tang_http "${TANG_DB}" "" "${TMP_DIR}/tang.log" || rlDie "Temporary Tang server did not start"
         TANG_PORT="${TANG_HTTP_PORT}"
         TANG_URL="http://localhost:${TANG_PORT}"
 
-        VERSION="$(curl -fsS --connect-timeout 5 --max-time 10 "${TANG_URL}/version")" || rlDie "Local Tang /version endpoint is unavailable"
+        VERSION="$(curl -fsS --connect-timeout 5 --max-time 10 "${TANG_URL}/version")" \
+            || pqc_skip_or_die "Local Tang /version endpoint is unavailable: the full PQC stack is not available on this host"
         if [[ "$(jq -r '.features.hybrid_recovery // false' <<< "${VERSION}")" != "true" ]]; then
-            rlDie "Local Tang does not report hybrid recovery support"
+            pqc_skip_or_die "Local Tang does not report hybrid recovery support"
         fi
         rlLogInfo "Tang reports version $(jq -r '.tang_version // empty' <<< "${VERSION}") with hybrid recovery"
 
@@ -496,17 +522,30 @@ rlJournalStart
         # The lock path is deliberately fixed (never TMPDIR-derived) and
         # shared with generate-fixture.sh, so a generator and a test
         # running under different TMPDIR values still serialize on the
-        # same shared port.
+        # same shared port. The open is hardened like the generator's:
+        # an existing non-regular path is refused up front, the O_RDWR
+        # open cannot block on a FIFO swapped in behind the check, and
+        # the opened descriptor must resolve to exactly the lock path,
+        # so a swapped symlink is refused too.
         FIXTURE_LOCK="/tmp/clevis-fixture-${FIXTURE_TANG_PORT}.lock"
-        if [ -L "${FIXTURE_LOCK}" ]; then
-            rlFail "Fixture lock path ${FIXTURE_LOCK} is a symlink; refusing to touch it"
+        if [ -e "${FIXTURE_LOCK}" ] && [ ! -f "${FIXTURE_LOCK}" ]; then
+            rlFail "Fixture lock path ${FIXTURE_LOCK} exists and is not a regular file; refusing to touch it"
             fixture_contention=1
-        elif ! { exec 8>>"${FIXTURE_LOCK}" && flock -w 300 8; }; then
-            rlFail "Could not acquire the fixture port lock ${FIXTURE_LOCK}"
-            fixture_contention=1
-        elif ss -tln 2>/dev/null | grep -q ":${FIXTURE_TANG_PORT} "; then
-            rlFail "Port ${FIXTURE_TANG_PORT} is occupied while the fixture lock is held: report as port contention, not as a fixture or KDF failure"
-            fixture_contention=1
+        else
+            exec 8<>"${FIXTURE_LOCK}" || { rlFail "Could not open the fixture port lock ${FIXTURE_LOCK}"; fixture_contention=1; }
+        fi
+        if [ "${fixture_contention}" != "1" ]; then
+            if [ ! -f /proc/self/fd/8 ] \
+               || [ "$(readlink -f /proc/self/fd/8)" != "${FIXTURE_LOCK}" ]; then
+                rlFail "Fixture lock descriptor does not resolve to ${FIXTURE_LOCK}; refusing a swapped lock path"
+                fixture_contention=1
+            elif ! flock -w 300 8; then
+                rlFail "Could not acquire the fixture port lock ${FIXTURE_LOCK} within 300s"
+                fixture_contention=1
+            elif ss -tln 2>/dev/null | grep -q ":${FIXTURE_TANG_PORT} "; then
+                rlFail "Port ${FIXTURE_TANG_PORT} is occupied while the fixture lock is held: report as port contention, not as a fixture or KDF failure"
+                fixture_contention=1
+            fi
         fi
         if [ "${fixture_contention}" = "1" ]; then
             rlLogInfo "Skipping the fixture decryption because of port contention"
@@ -569,12 +608,16 @@ rlJournalStart
                 cp -r "${fdir}/tang-db" "${TMP_DIR}/fixture-db"
                 # 8>&- keeps the fixture lock out of the tangd/socat
                 # child: an orphaned listener must not hold the lock
-                # after the test exits.
+                # after the test exits. The started-flag is set BEFORE
+                # the call so an interruption between the listener
+                # starting and the bookkeeping completing still leaves
+                # cleanup able to stop it by port.
+                FIXTURE_TANG_STARTED=1
                 if ! start_tang_http "${TMP_DIR}/fixture-db" "${FIXTURE_TANG_PORT}" "${TMP_DIR}/fixture-tang.log" 8>&-; then
+                    FIXTURE_TANG_STARTED=0
                     rlFail "Could not start tang for fixture '${fname}' on port ${FIXTURE_TANG_PORT}: the port is baked into the frozen binding and cannot be changed, so free it and re-run"
                     continue
                 fi
-                FIXTURE_TANG_STARTED=1
                 if clevis decrypt < "${fdir}/binding.jwe" > "${TMP_DIR}/fixture.out" 2> "${TMP_DIR}/fixture.err"; then
                     rlPass "Fixture '${fname}' decrypts with the current KDF dispatch"
                     rlRun "cmp -s '${fdir}/expected.txt' '${TMP_DIR}/fixture.out'" 0 "Fixture '${fname}' plaintext matches the frozen expectation"

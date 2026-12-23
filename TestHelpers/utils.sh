@@ -389,17 +389,12 @@ stop_tang_http() {
     fi
 
     if _tang_http_was_stopped "$port"; then
-        # The port was ours and its listener was already stopped. If
-        # something listens on it again, it is most plausibly a
-        # listener this test restarted (e.g. from a subshell, whose
-        # bookkeeping cannot reach the parent) -- clean it up rather
-        # than leaking it. An idle port stays untouched.
-        if ss -tln 2>/dev/null | grep -q ":${port} "; then
-            rlLogWarning "a listener is running on port $port although it was stopped before; falling back to fuser" 1>&2
-            fuser -s -k "$port/tcp" 2>/dev/null
-        else
-            rlLogInfo "tangd on port $port was already stopped; ignoring the repeated stop" 1>&2
-        fi
+        # The port was ours and its listener was already stopped; a
+        # repeated stop is a no-op. A listener restarted on this port
+        # from the main shell clears the stopped state and is tracked
+        # normally above; anything else on the port was never ours to
+        # kill, so no fallback ever runs here.
+        rlLogInfo "tangd on port $port was already stopped; ignoring the repeated stop" 1>&2
         return 0
     fi
 

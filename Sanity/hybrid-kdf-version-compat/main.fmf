@@ -15,7 +15,6 @@ framework: beakerlib
 require:
   - clevis
   - clevis-luks
-  - clevis-pin-tang-pqc
   - curl
   - cryptsetup
   - jose
