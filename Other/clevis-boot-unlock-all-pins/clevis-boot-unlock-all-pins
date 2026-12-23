@@ -62,10 +62,11 @@ EOF
         done
       done
     fi
-    # Add a hybrid tang-pqc binding when the VM carries the PQC pin
-    # (e.g. installed via EXTRA_VM_REPOS) and the Tang server advertises
-    # hybrid recovery. The binding marker tells the host test that the
-    # hybrid boot-unlock assertions apply to this run.
+    # Add a hybrid tang-pqc binding when the VM's clevis carries the
+    # tang-pqc pin (the pin ships inside the clevis package this test
+    # requires) and the Tang server advertises hybrid recovery. The
+    # marker files tell the host test which of the three outcomes
+    # happened: bound, attempted-but-failed, or skipped.
     if [ -n "${TANG_PQC_THP}" ] \
        && command -v clevis-encrypt-tang-pqc >/dev/null 2>&1 \
        && curl -sfg "https://${TANG_SERVER}/version" 2>/dev/null \
@@ -83,7 +84,8 @@ EOF
         touch /root/hybrid-tang-pqc-bound
         echo "hybrid tang-pqc boot binding: bound"
       else
-        echo "hybrid tang-pqc boot binding: FAILED"
+        touch /root/hybrid-tang-pqc-failed
+        echo "hybrid tang-pqc boot binding: FAILED (attempted but a device did not bind)"
       fi
     else
       echo "tang-pqc pin or hybrid Tang server unavailable - skipping hybrid boot binding"

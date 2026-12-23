@@ -9,6 +9,8 @@ test: ./runtest.sh
 recommend:
   - clevis
   - tang
+  - curl
+  - jq
 duration: 10m
 enabled: true
 tag:

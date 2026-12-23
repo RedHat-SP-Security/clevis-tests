@@ -244,21 +244,29 @@ EOF
 
       # ensures clevis waits for network before contacting the Tang server.
       # The observable proof is the absence of "Error communicating" messages.
-      # The count is 2 on plain composes (sss + standalone tang) and 3
-      # when the hybrid tang-pqc boot binding was added, hence -ge.
+      # The sss and standalone tang bindings are counted with strict pin
+      # patterns: a loose 'tang' match would also count tang-pqc, so a
+      # missing standalone tang binding could hide behind the hybrid one.
       if rlIsRHELLike '>=10.3'; then
-        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do count=\$(clevis luks list -d \"\$dev\" | grep -Ec \"tang\"); echo \"\$dev: \$count Tang bindings\"; test \"\$count\" -ge 2 || exit 1; done'" 0 \
-          "Verify the Tang bindings per LUKS device"
+        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do sss_n=\$(clevis luks list -d \"\$dev\" | grep -Ec \":[[:space:]]+sss([[:space:]]|\$)\"); tang_n=\$(clevis luks list -d \"\$dev\" | grep -Ec \":[[:space:]]+tang([[:space:]]|\$)\"); echo \"\$dev: \$sss_n sss + \$tang_n tang bindings\"; test \"\$sss_n\" -ge 1 -a \"\$tang_n\" -ge 1 || exit 1; done'" 0 \
+          "Verify the sss and standalone Tang bindings per LUKS device"
       fi
 
-      # When the VM snippet bound the hybrid tang-pqc pin, prove the
-      # binding is present and that early-boot unlocking worked with it:
-      # the device activated without any password prompt during this boot.
+      # The VM snippet marks whether the hybrid tang-pqc binding was
+      # bound, attempted-but-failed, or skipped (pin or hybrid server
+      # unavailable). Boot-time unlock cannot be attributed to a single
+      # token -- cryptsetup activates the device with the first token
+      # that succeeds -- so the hybrid assertions combine the marker,
+      # per-device binding presence, a live recovery of the hybrid
+      # slot's passphrase in the booted VM, and the early-boot unlock
+      # having finished without a password prompt.
       if vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-bound" >/dev/null 2>&1; then
-        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do count=\$(clevis luks list -d \"\$dev\" | grep -Ec \"tang-pqc\"); echo \"\$dev: \$count hybrid bindings\"; test \"\$count\" -ge 1 || exit 1; done'" 0 \
-          "Verify the hybrid tang-pqc binding on every LUKS device"
+        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do slot=\$(clevis luks list -d \"\$dev\" | grep -E \":[[:space:]]+tang-pqc([[:space:]]|\$)\" | head -1 | cut -d: -f1 | tr -d \" \"); [ -n \"\$slot\" ] || exit 1; clevis luks pass -d \"\$dev\" -s \"\$slot\" >/dev/null || exit 1; echo \"\$dev: hybrid slot \$slot recovered\"; done'" 0 \
+          "The hybrid tang-pqc binding recovers its slot passphrase in the booted VM"
         rlRun "vmCmd ${ADDR} 'journalctl -b | grep -Ec \"Finished systemd-cryptsetup|Finished Cryptography Setup\"'" 0 \
           "Early-boot unlock finished with the hybrid binding present"
+      elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-failed" >/dev/null 2>&1; then
+        rlFail "The hybrid tang-pqc boot binding was attempted but did not complete on every LUKS device"
       else
         rlLogInfo "No hybrid tang-pqc binding in the VM (pin or hybrid Tang server unavailable) - skipping hybrid boot assertions"
       fi

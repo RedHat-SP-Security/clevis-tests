@@ -76,6 +76,12 @@ rlJournalStart
 
     if ${HYBRID_AVAILABLE}; then
     rlPhaseStart FAIL "clevis encrypt tang-pqc using first server, decrypt using second"
+        # The classical phase above leaves the second server's cache
+        # running; switch back to the first server's key cache so the
+        # hybrid round-trip exercises failover between the two caches
+        # and not a restart of the same one.
+        rlRun "stop_tang_http '$port'" 0 "Stop the second Tang server"
+        start_tang_http "tangd/cache" "$port" || rlDie "Could not restart the first Tang server on port $port"
         # The sig key location depends on the tang layout (legacy db or
         # direct-served cache); either way both servers share it.
         thp="$(jose jwk thp -i tangd/cache/sig.jwk 2>/dev/null || jose jwk thp -i tangd/db/sig.jwk)"

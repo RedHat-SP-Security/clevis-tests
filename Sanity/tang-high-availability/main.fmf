@@ -18,6 +18,7 @@ recommend:
   - psmisc
   - curl
   - python3
+  - jq
 duration: 5m
 enabled: true
 tag:
