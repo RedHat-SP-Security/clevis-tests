@@ -152,7 +152,7 @@ rlJournalStart
             rlAssertEquals "Every key share records the hybrid KEM algorithm" "${KEM_ALG}" "$(jq -r '.clevis."tang-pqc".alg // empty' <<< "${chdr}")"
             rlAssertEquals "Every key share carries ECMR and KEM thumbprints" "true" "$(jq -r '.kid and .kem_kid' <<< "${chdr}")"
             hybrid_children=$((hybrid_children + 1))
-        done < <(jq -r '.clevis.sss.jwe[]' "${TMP_DIR}/sss-t1-general.json")
+        done < <(jq -r '.clevis.sss.jwe[]' "${TMP_DIR}/sss-t1-hdr.json")
         rlAssertEquals "Both key shares are hybrid children" "2" "${hybrid_children}"
 
         # Threshold t=1: either server alone satisfies the policy.
@@ -211,7 +211,7 @@ rlJournalStart
                 tang-pqc) hybrid_child="${chdr}" ;;
                 *) rlFail "SSS child carries an unexpected pin: ${chdr}" ;;
             esac
-        done < <(jq -r '.clevis.sss.jwe[]' "${TMP_DIR}/mixed-general.json")
+        done < <(jq -r '.clevis.sss.jwe[]' "${TMP_DIR}/mixed-hdr.json")
         rlAssertEquals "The mixed policy holds two key shares" "2" "${child_count}"
         if [ -n "${classical_child}" ]; then
             rlAssertEquals "The classical child is explicitly typed" "tang" "$(jq -r '.clevis.pin' <<< "${classical_child}")"
