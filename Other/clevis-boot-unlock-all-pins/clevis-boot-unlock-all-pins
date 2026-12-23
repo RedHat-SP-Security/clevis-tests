@@ -11,6 +11,9 @@ echo "# %clevis-boot-unlock-all-pins post   #"
 echo "#######################"
 (
   TANG_SERVER='@TANG_SERVER@'
+  # SHA-256 thumbprint of the Tang signing key, provided by the host
+  # test only when the host stack is hybrid-capable.
+  TANG_PQC_THP='@TANG_PQC_THP@'
   REQ_PKGS='clevis-dracut'
   # Sanity check.
   skip=
@@ -30,8 +33,54 @@ EOF
   if [ -z "${skip}" ]; then
     # Download advertisement.
     curl -sfg https://"${TANG_SERVER}"/adv -o adv.jws
-    # Bind all LUKS devices
     max_attempts=10
+    # Bind the hybrid tang-pqc pin FIRST: clevis-luks-askpass tries the
+    # bindings in slot order during early boot, so the hybrid token is
+    # the one exercised at boot instead of being shadowed by the
+    # classical bindings bound below. The pin ships inside the clevis
+    # package this test requires. Outcomes are recorded as marker files
+    # so the host can tell bound, failed and confirmed-skipped apart --
+    # a failed availability probe is a failure, never a skip.
+    if [ -z "${TANG_PQC_THP}" ]; then
+      echo "host provided no hybrid thumbprint (no hybrid stack on the test host) - skipping hybrid boot binding"
+    elif ! command -v clevis-encrypt-tang-pqc >/dev/null 2>&1; then
+      touch /root/hybrid-tang-pqc-skipped
+      echo "tang-pqc pin not present in the VM - skipping hybrid boot binding"
+    elif ! curl -sfg --connect-timeout 5 --max-time 10 "https://${TANG_SERVER}/version" 2>/dev/null \
+         | grep -Eq '"hybrid_recovery" *: *true'; then
+      # The host confirmed hybrid recovery on this server before
+      # provisioning; a failing probe here is an error, not a skip.
+      touch /root/hybrid-tang-pqc-failed
+      echo "hybrid Tang server probe failed (the host confirmed hybrid_recovery before provisioning)"
+    else
+      # The in-progress marker lets the host distinguish a genuine
+      # skip from a run interrupted between the first device bind and
+      # the terminal marker: a dangling in-progress marker fails the
+      # test instead of passing as a skip.
+      touch /root/hybrid-tang-pqc-in-progress
+      bound=yes
+      for dev in $(blkid -t TYPE=crypto_LUKS -o device); do
+        attempts=0
+        until clevis luks bind -f -d "${dev}" tang-pqc '{"url":"https://'"${TANG_SERVER}"'","thp":"'"${TANG_PQC_THP}"'","alg":"ML-KEM-768"}' <<< '@LUKS_PW@'; do
+          attempts=$((attempts+1))
+          [ "${attempts}" -ge "${max_attempts}" ] && { bound=; break; }
+          sleep 0.1
+        done
+      done
+      if [ -n "${bound}" ]; then
+        touch /root/hybrid-tang-pqc-bound
+        echo "hybrid tang-pqc boot binding: bound"
+      else
+        touch /root/hybrid-tang-pqc-failed
+        echo "hybrid tang-pqc boot binding: FAILED (attempted but a device did not bind)"
+      fi
+      # Removed only after the terminal marker exists: an interruption
+      # at any point leaves either the in-progress marker alone (the
+      # host check fails) or a terminal marker alongside it (the host
+      # checks the terminal marker first).
+      rm -f /root/hybrid-tang-pqc-in-progress
+    fi
+    # Bind all LUKS devices with the sss pin (tang + tpm2).
     for dev in $(blkid -t TYPE=crypto_LUKS -o device); do
       attempts=0
       # We may hit an issue in which the generation of the new passphrase

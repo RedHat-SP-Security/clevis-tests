@@ -17,6 +17,12 @@ prepare:
       - curl -fsSLo /etc/yum.repos.d/sarroutb-tang-pqc.repo https://copr.devel.redhat.com/coprs/sarroutb/tang-pqc/repo/rhel-10.dev/sarroutb-tang-pqc-rhel-10.dev.repo
       - curl -fsSLo /etc/yum.repos.d/sarroutb-clevis-pqc.repo https://copr.devel.redhat.com/coprs/sarroutb/clevis-pqc/repo/rhel-10.dev/sarroutb-clevis-pqc-rhel-10.dev.repo
 
+# Hybrid coverage is the point of this plan: when the hybrid tang-pqc
+# stack is unavailable, the gated hybrid phases must fail the run
+# instead of silently skipping (hybrid_tang_pqc_gate honors this).
+environment:
+  PQC_HYBRID_REQUIRED: "1"
+
 discover:
   - name: hybrid-pqc
     how: fmf
@@ -24,6 +30,9 @@ discover:
 #      - /Sanity/hybrid-kem-no-fallback
       - /Sanity/pin-tang
       - /Sanity/bind-luks
+      - /Sanity/tang-pin-TLS
+      - /Sanity/tang-high-availability
+      - /Sanity/sha256-thp
 
 execute:
   how: tmt

@@ -95,12 +95,29 @@ rlJournalStart
     rlRun "gen_tls_cert ${CRYPTO_ALG} 'server.key' 'server.crt' ${TANG_IP}" 0 "Generate TLS certificate"
     rlRun "mkdir -p tangd/db"
     gen_tang_keys "tangd/db"
-    # Start Tang using the socat utility and capture the port it's running on
-    TANG_PORT=$(start_tang_fn "tangd/db")
+    # Start Tang with a request log: tangd records every request it
+    # serves, so a snapshot of the log taken right after the VM boots
+    # proves which endpoints early-boot unlocking contacted.
+    TANG_LOG="$(pwd)/tangd-boot.log"
+    TANG_PORT=$(start_tang_fn "tangd/db" "" "${TANG_LOG}")
     rlLog "Port: ${TANG_PORT}"
     rlLog "IP: ${TANG_IP}"
     # Verify Tang is responsive over TLS on the new dynamic port
     rlRun "curl -k https://$TANG_IP:$TANG_PORT/adv" 0 "Verify Tang is responsive"
+
+    # The VM snippet adds a hybrid tang-pqc boot binding only when the
+    # host confirms its own Tang server is hybrid-capable: jose can
+    # provide the ML-KEM-768 key AND the running server reports
+    # hybrid_recovery. The thumbprint pins the VM-side binding to this
+    # server's signing key; when it stays empty the host itself decided
+    # the hybrid stack is unavailable and the snippet skips cleanly.
+    TANG_PQC_THP=""
+    if tang_has_kem \
+       && curl -ksf --connect-timeout 5 --max-time 10 "https://${TANG_IP}:${TANG_PORT}/version" \
+          | grep -Eq '"hybrid_recovery" *: *true'; then
+        TANG_PQC_THP="$(jose jwk thp -i tangd/db/sig.jwk)"
+    fi
+    rlLogInfo "TANG_PQC_THP: ${TANG_PQC_THP:-<unset> - the hybrid boot binding will be skipped}"
 : <<'EOF'
 #TODO
 #PKCS11 setup
@@ -167,6 +184,11 @@ EOF
     rlLog "Address of tang server: $TANG_SERVER"
     CERT_PATH=$(pwd)/server.crt
 
+    # Forwarded to the VM snippet only when the hybrid stack is present;
+    # an empty value keeps the -v flag out of the 10mt invocation.
+    _v_pqc=""
+    [ -n "${TANG_PQC_THP}" ] && _v_pqc="-v TANG_PQC_THP=${TANG_PQC_THP}"
+
     # Retry and fallback logic for VM creation to handle transient
     # compose mirror infrastructure failures.
     _MAX_RETRIES=3
@@ -177,7 +199,7 @@ EOF
       rlLogInfo "Creating VM with SYSTEM='${SYSTEM}' (attempt ${_attempt}/${_MAX_RETRIES})"
       VM_ID="$(10mt -z -s ${SYSTEM} -k ~/.ssh/id_rsa.pub -a "${ADDR}" \
         -t -x clevis-boot-unlock-all-pins \
-        -v TANG_SERVER=${TANG_SERVER} -f $CERT_PATH)"
+        -v TANG_SERVER=${TANG_SERVER} ${_v_pqc} -f $CERT_PATH)"
       [ -n "${VM_ID}" ] && break
       VM_ID=""
       [ "${_attempt}" -lt "${_MAX_RETRIES}" ] \
@@ -193,7 +215,7 @@ EOF
           rlLogInfo "Creating VM with SYSTEM='${_system_base}' (attempt ${_attempt}/${_MAX_RETRIES})"
           VM_ID="$(10mt -z -s ${_system_base} -k ~/.ssh/id_rsa.pub -a "${ADDR}" \
             -t -x clevis-boot-unlock-all-pins \
-            -v TANG_SERVER=${TANG_SERVER} -f $CERT_PATH)"
+            -v TANG_SERVER=${TANG_SERVER} ${_v_pqc} -f $CERT_PATH)"
           [ -n "${VM_ID}" ] && break
           VM_ID=""
           [ "${_attempt}" -lt "${_MAX_RETRIES}" ] \
@@ -220,6 +242,13 @@ EOF
       rlRun "vmWaitByAddr ${ADDR}" \
         || rlDie "Cannot continue without VM responding"
 
+      # Snapshot the Tang request log: everything it holds so far was
+      # served during provisioning and early boot, before any post-boot
+      # assertion contacts the server. Early-boot unlocking happens in
+      # the initramfs, before sshd starts, so the snapshot bounds the
+      # boot window exactly.
+      rlRun "cp '${TANG_LOG}' '${TANG_LOG}.boot'" 0 "Snapshot the early-boot Tang request log"
+
       if rlIsRHELLike '>=10'; then
         rlRun "vmCmd ${ADDR} journalctl -b | grep \"Finished systemd-cryptsetup\""
       else
@@ -229,9 +258,46 @@ EOF
 
       # ensures clevis waits for network before contacting the Tang server.
       # The observable proof is the absence of "Error communicating" messages.
+      # The sss and standalone tang bindings are counted with strict pin
+      # patterns: a loose 'tang' match would also count tang-pqc, so a
+      # missing standalone tang binding could hide behind the hybrid one.
       if rlIsRHELLike '>=10.3'; then
-        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do count=\$(clevis luks list -d \"\$dev\" | grep -Ec \"tang\"); echo \"\$dev: \$count Tang bindings\"; test \"\$count\" -eq 2 || exit 1; done'" 0 \
-          "Verify two standalone Tang bindings per LUKS device"
+        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do sss_n=\$(clevis luks list -d \"\$dev\" | grep -Ec \":[[:space:]]+sss([[:space:]]|\$)\"); tang_n=\$(clevis luks list -d \"\$dev\" | grep -Ec \":[[:space:]]+tang([[:space:]]|\$)\"); echo \"\$dev: \$sss_n sss + \$tang_n tang bindings\"; test \"\$sss_n\" -ge 1 -a \"\$tang_n\" -ge 1 || exit 1; done'" 0 \
+          "Verify the sss and standalone Tang bindings per LUKS device"
+      fi
+
+      # The VM snippet marks whether the hybrid tang-pqc binding was
+      # bound, attempted-but-failed, interrupted, or skipped (pin or
+      # hybrid server unavailable). Early-boot attribution comes from
+      # the Tang request-log snapshot: /rec-kem is the hybrid pin's
+      # recovery endpoint and is never contacted during provisioning
+      # (binding only uses /adv, /adv-kem and /version), so a POST
+      # /rec-kem in the snapshot is the hybrid token unlocking during
+      # early boot. The live recovery of the hybrid slot's passphrase
+      # additionally proves the binding works in the booted VM.
+      if vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-bound" >/dev/null 2>&1; then
+        # Every LUKS device's hybrid token must have run its KEM
+        # recovery during early boot: one POST /rec-kem per device (and
+        # never fewer), counted from the boot-window Tang log snapshot.
+        luks_count="$(vmCmd "${ADDR}" "blkid -t TYPE=crypto_LUKS -o device | wc -l" 2>/dev/null | tail -1 | tr -d '[:space:]')"
+        rlAssertNotEquals "LUKS device count discovered in the VM" "" "${luks_count:-}"
+        rec_kem_count="$(grep -c 'POST /rec-kem' "${TANG_LOG}.boot" || true)"
+        rlAssertGreaterOrEqual "Every LUKS device ran its hybrid KEM recovery during early boot" \
+            "${rec_kem_count}" "${luks_count:-0}"
+        rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do slot=\$(clevis luks list -d \"\$dev\" | grep -E \":[[:space:]]+tang-pqc([[:space:]]|\$)\" | head -1 | cut -d: -f1 | tr -d \" \"); [ -n \"\$slot\" ] || exit 1; clevis luks pass -d \"\$dev\" -s \"\$slot\" >/dev/null || exit 1; echo \"\$dev: hybrid slot \$slot recovered\"; done'" 0 \
+          "The hybrid tang-pqc binding recovers its slot passphrase in the booted VM"
+        rlRun "vmCmd ${ADDR} 'journalctl -b | grep -Ec \"Finished systemd-cryptsetup|Finished Cryptography Setup\"'" 0 \
+          "Early-boot unlock finished with the hybrid binding present"
+      elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-failed" >/dev/null 2>&1; then
+        rlFail "The hybrid tang-pqc boot binding was attempted (or its availability probe failed) but did not complete on every LUKS device"
+      elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-in-progress" >/dev/null 2>&1; then
+        rlFail "The hybrid tang-pqc boot binding was interrupted before reaching a terminal outcome"
+      elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-skipped" >/dev/null 2>&1; then
+        rlLogInfo "The tang-pqc pin is not present in the VM - skipping hybrid boot assertions (confirmed skip)"
+      elif [ -n "${TANG_PQC_THP}" ]; then
+        rlFail "The hybrid boot binding was requested but the VM recorded no outcome"
+      else
+        rlLogInfo "No hybrid stack on the test host - the hybrid boot binding was not requested"
       fi
 
       # Now we setup any extra VM repos.
