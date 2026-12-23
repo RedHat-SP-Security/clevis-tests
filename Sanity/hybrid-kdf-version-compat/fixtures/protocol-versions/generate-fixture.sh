@@ -45,7 +45,7 @@ if [ -e "${OUT}" ]; then
     exit 1
 fi
 
-for command in clevis clevis-encrypt-tang-pqc jose jq curl socat ss; do
+for command in clevis clevis-encrypt-tang-pqc jose jq curl socat ss flock; do
     command -v "${command}" >/dev/null 2>&1 \
         || { echo "missing command: ${command}" >&2; exit 1; }
 done
@@ -54,6 +54,17 @@ jose jwk gen -i '{"alg":"ML-KEM-768"}' -o /dev/null 2>/dev/null \
 tangd="$(command -v tangd 2>/dev/null || true)"
 [ -n "${tangd}" ] || tangd=/usr/libexec/tangd
 [ -x "${tangd}" ] || { echo "tangd executable not found" >&2; exit 1; }
+
+# Serialize concurrent runs: the fixture port is fixed, so two
+# generators (or a generator and a test serving the fixture keys) would
+# otherwise race for it and the loser could encrypt against the
+# winner's tang server while committing its own keys -- an undecryptable
+# fixture. The lock also guards the port pre-check below against a
+# check-then-bind race.
+LOCK_FILE="${TMPDIR:-/tmp}/clevis-fixture-${FIXTURE_PORT}.lock"
+exec 9>"${LOCK_FILE}"
+flock 9
+
 if ss -tln | grep -q ":${FIXTURE_PORT} "; then
     echo "port ${FIXTURE_PORT} is already in use; free it first" >&2
     exit 1
@@ -66,12 +77,20 @@ jose jwk gen -i "{\"alg\":\"${KEM_ALG}\"}" -o "${OUT}/tang-db/kem.jwk"
 
 TMP="$(mktemp -d)"
 PID=""
+FINISHED=0
 cleanup() {
     if [ -n "${PID}" ]; then
         kill "${PID}" 2>/dev/null || :
         wait "${PID}" 2>/dev/null || :
     fi
     rm -rf "${TMP}"
+    # A failed run must not leave a partial fixture behind: this script
+    # refuses to overwrite an existing output directory, so leftovers
+    # would block retries until they are cleaned up by hand. The
+    # output directory is preserved only after a fully successful run.
+    if [ "${FINISHED}" != "1" ]; then
+        rm -rf "${OUT}"
+    fi
 }
 trap cleanup EXIT
 
@@ -81,6 +100,15 @@ cp -r "${OUT}/tang-db" "${TMP}/db"
 nohup socat "tcp4-listen:${FIXTURE_PORT},bind=127.0.0.1,reuseaddr,fork" \
     exec:"${tangd} ${TMP}/db" > "${TMP}/tang.log" 2>&1 &
 PID=$!
+# Verify OUR listener holds the port. Without this a process that
+# slipped past the pre-check could be mistaken for readiness below and
+# the binding would be encrypted against a foreign server.
+sleep 1
+if ! ss -tlnp 2>/dev/null | grep ":${FIXTURE_PORT} " | grep -q "pid=${PID},"; then
+    echo "our socat (pid ${PID}) did not bind port ${FIXTURE_PORT}" >&2
+    cat "${TMP}/tang.log" >&2
+    exit 1
+fi
 
 for i in $(seq 1 30); do
     curl -fsS "http://localhost:${FIXTURE_PORT}/adv" > /dev/null 2>&1 && break
@@ -119,6 +147,10 @@ jq -n \
 kill "${PID}"
 wait "${PID}" 2>/dev/null || true
 PID=""
+
+# Only now is the fixture complete: the cleanup trap preserves the
+# output directory from this point on.
+FINISHED=1
 
 echo "Fixture written to ${OUT}"
 echo "Commit it under fixtures/protocol-versions/ without further changes."

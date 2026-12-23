@@ -13,6 +13,9 @@ component:
 test: ./runtest.sh
 framework: beakerlib
 require:
+  - clevis
+  - clevis-luks
+  - clevis-pin-tang-pqc
   - curl
   - cryptsetup
   - jose
@@ -21,8 +24,6 @@ require:
   - psmisc
   - tang
   - socat
-recommend:
-  - clevis-pin-tang-pqc
 duration: 30m
 enabled: true
 tag:

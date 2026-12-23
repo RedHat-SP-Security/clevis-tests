@@ -445,15 +445,23 @@ save_jwe_header() {
 # tang_pub-mode bindings, where no advertisement is embedded). On
 # failure the decoded header is printed to the test log, which makes
 # payload mismatches easier to diagnose than a bare grep failure.
+# The decoded header goes to a file created by mktemp (O_CREAT|O_EXCL,
+# mode 0600): a predictable path could be pre-created as a symlink by
+# a local user and would then be truncated by the redirect.
 grep_b64() {
+    local hdr
+    hdr="$(mktemp "${TmpDir:-/tmp}/grep_b64.XXXXXX")" \
+        || { rlFail "Cannot create a temporary file for grep_b64"; return 1; }
     if ! jose jwe fmt -i- < "$2" | jose fmt -j- -Og protected -u- \
-            | jose b64 dec -i- > "${TmpDir:-/tmp}/grep_b64.hdr" 2>/dev/null; then
+            | jose b64 dec -i- > "${hdr}" 2>/dev/null; then
         rlFail "Cannot decode the protected header of '$2'"
+        rm -f "${hdr}"
         return 1
     fi
-    rlRun "grep -q \"$1\" '${TmpDir:-/tmp}/grep_b64.hdr'" 0 \
+    rlRun "grep -q \"$1\" '${hdr}'" 0 \
         "Protected header of '$2' should contain '$1'" \
-        || cat "${TmpDir:-/tmp}/grep_b64.hdr"
+        || cat "${hdr}"
+    rm -f "${hdr}"
 }
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

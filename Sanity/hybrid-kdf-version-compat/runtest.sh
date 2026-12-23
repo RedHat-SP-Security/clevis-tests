@@ -137,8 +137,14 @@ token_id_for_pin() { # DEVICE PIN
 
 # Creates a passphrase-protected LUKS2 image at path $1.
 create_luks2_image() { # PATH
-    rlRun "dd if=/dev/zero of='$1' bs=1M count=64 status=none" 0 "Create temporary LUKS2 image"
-    rlRun "cryptsetup luksFormat --type luks2 --batch-mode --key-file '${TMP_DIR}/luks.pass' '$1'" 0 "Format temporary LUKS2 image"
+    # rlRun evaluates its string as a shell command, so the paths are
+    # %q-quoted: a TMPDIR value containing shell syntax must never be
+    # able to close the quoting and change the command's meaning.
+    local img_q pass_q
+    img_q="$(printf '%q' "$1")"
+    pass_q="$(printf '%q' "${TMP_DIR}/luks.pass")"
+    rlRun "dd if=/dev/zero of=${img_q} bs=1M count=64 status=none" 0 "Create temporary LUKS2 image"
+    rlRun "cryptsetup luksFormat --type luks2 --batch-mode --key-file ${pass_q} ${img_q}" 0 "Format temporary LUKS2 image"
 }
 
 # Runs `clevis luks unlock` on device $1 expecting failure: asserts the
@@ -195,6 +201,11 @@ rlJournalStart
         rlLogInfo "Frozen fixture directory: ${FIXTURES_DIR}"
 
         TMP_DIR="$(mktemp -d)" || rlDie "Could not create temporary directory"
+        # The rlRun strings below interpolate ${TMP_DIR}-derived paths;
+        # refuse a TMPDIR whose expansion contains shell metacharacters,
+        # so the paths can never change the meaning of those commands.
+        [[ "${TMP_DIR}" =~ ^[A-Za-z0-9/._-]+$ ]] \
+            || rlDie "TMPDIR-derived path is not shell-safe: ${TMP_DIR}"
         TANG_DB="${TMP_DIR}/tang/db"
         rlRun "mkdir -p '${TANG_DB}'" 0 "Create temporary Tang key database"
         printf '%s\n' "${LUKS_PASSPHRASE}" > "${TMP_DIR}/luks.pass"
@@ -328,10 +339,20 @@ rlJournalStart
         # (b) Corrupted KEM ciphertext: ML-KEM decapsulation of a
         # valid-size but tampered ciphertext silently yields a wrong
         # shared secret, so only the A256GCM tag can catch it. The
-        # derivation must fail there -- loudly, with no plaintext.
+        # corrupted value lives in the protected header, which is also
+        # the JWE AAD, so the tag would fail on the AAD change alone;
+        # the content key is derived inside the pin from the live tang
+        # exchange and is never available to the test, so the tag cannot
+        # be recomputed for the tampered header. What this case proves
+        # instead: both recovery channels really ran with the corrupted
+        # ciphertext (the decapsulation path was exercised, not short-
+        # circuited by the header check), the derivation then failed
+        # loudly at the AEAD layer -- the only layer that can catch a
+        # wrong shared secret -- and no plaintext was emitted.
         cp "${TMP_DIR}/mis-general.json" "${TMP_DIR}/mis-ct.json"
         rlRun "tamper_jwe_header '${TMP_DIR}/mis-ct.json' '.clevis.\"tang-pqc\".clevis_kem_ct = (.clevis.\"tang-pqc\".clevis_kem_ct | if startswith(\"A\") then \"B\" + .[1:] else \"A\" + .[1:] end)'" 0 "Corrupt the stored KEM ciphertext"
         jwe_general_to_compact "${TMP_DIR}/mis-ct.json" > "${TMP_DIR}/mis-ct-compact.jwe"
+        : > "${TANG_PROXY_EVENTS}"
         if clevis decrypt < "${TMP_DIR}/mis-ct-compact.jwe" > "${TMP_DIR}/mis-ct.out" 2> "${TMP_DIR}/mis-ct.err"; then
             rlFail "Decrypt succeeded with a corrupted KEM ciphertext"
         else
@@ -339,6 +360,8 @@ rlJournalStart
             rlLogInfo "Expected decrypt error: $(<"${TMP_DIR}/mis-ct.err")"
             rlAssertEquals "No plaintext was emitted from the corrupted binding" "0" "$(wc -c < "${TMP_DIR}/mis-ct.out")"
         fi
+        rlRun "grep -Eq '(^|[[:space:]])POST /rec-kem/' '${TANG_PROXY_EVENTS}'" 0 "KEM decapsulation was attempted with the corrupted ciphertext"
+        rlRun "grep -Eq '(^|[[:space:]])POST /rec/' '${TANG_PROXY_EVENTS}'" 0 "ECMR recovery was attempted before the AEAD failure"
     rlPhaseEnd
 
     rlPhaseStartTest "KDF mismatch at the LUKS level leaves no partial state"
@@ -410,6 +433,12 @@ rlJournalStart
     rlPhaseEnd
 
     rlPhaseStartTest "Historical fixture regression"
+        # The fixture port is fixed by design: the frozen binding bakes
+        # http://localhost:45190 into its protected header, which is the
+        # JWE AAD, so neither the URL nor the port can ever be rewritten
+        # and a per-invocation port is not possible. A collision with
+        # another process on this port therefore fails the phase loudly
+        # below instead of being worked around.
         if [ ! -d "${FIXTURES_DIR}" ]; then
             rlFail "Frozen fixture directory ${FIXTURES_DIR} does not exist"
         else
@@ -418,12 +447,15 @@ rlJournalStart
             shopt -u nullglob
             fixture_count=0
             for fdir in "${fixture_dirs[@]}"; do
-                [ -f "${fdir}/metadata.json" ] || continue
-                fixture_count=$((fixture_count + 1))
                 fname="$(basename "${fdir}")"
+                fixture_count=$((fixture_count + 1))
+                if [ ! -f "${fdir}/metadata.json" ]; then
+                    rlFail "Fixture '${fname}' is missing metadata.json: not a recognizable frozen fixture (see fixtures/protocol-versions/README.md)"
+                    continue
+                fi
                 rlLogInfo "Verifying frozen fixture '${fname}': $(jq -c . "${fdir}/metadata.json")"
-                if [ ! -f "${fdir}/binding.jwe" ] || [ ! -f "${fdir}/expected.txt" ]; then
-                    rlFail "Fixture '${fname}' is incomplete (binding.jwe or expected.txt missing)"
+                if [ ! -f "${fdir}/binding.jwe" ] || [ ! -f "${fdir}/expected.txt" ] || [ ! -d "${fdir}/tang-db" ]; then
+                    rlFail "Fixture '${fname}' is incomplete (binding.jwe, expected.txt or tang-db missing)"
                     continue
                 fi
                 rlAssertEquals "Fixture '${fname}' expects the fixed tang port" \
@@ -432,7 +464,7 @@ rlJournalStart
                 rm -rf "${TMP_DIR}/fixture-db"
                 cp -r "${fdir}/tang-db" "${TMP_DIR}/fixture-db"
                 if ! start_tang_http "${TMP_DIR}/fixture-db" "${FIXTURE_TANG_PORT}" "${TMP_DIR}/fixture-tang.log"; then
-                    rlFail "Could not start tang for fixture '${fname}' (is port ${FIXTURE_TANG_PORT} occupied?)"
+                    rlFail "Could not start tang for fixture '${fname}' on port ${FIXTURE_TANG_PORT}: the port is baked into the frozen binding and cannot be changed, so free it and re-run"
                     continue
                 fi
                 FIXTURE_TANG_STARTED=1
