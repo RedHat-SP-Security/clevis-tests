@@ -2,10 +2,11 @@ summary: Test of clevis boot unlock via all possible pins (tang, tpm2) and using
     sss.
 description: |
     Verify that a VM with a LUKS-encrypted disk can be automatically unlocked
-    during early boot using clevis with tang (over TLS) and sss pins. When the
-    VM carries the PQC stack (e.g. installed via EXTRA_VM_REPOS) and the Tang
-    server is hybrid-capable, a hybrid tang-pqc binding is also added and must
-    unlock at early boot.
+    during early boot using clevis with tang (over TLS) and sss pins. When
+    both the test host and the VM's clevis carry the tang-pqc pin (a compose
+    built with PQC support) and the Tang server is hybrid-capable, a hybrid
+    tang-pqc binding is bound first and must be the token that unlocks the
+    device during early boot.
 contact: Patrik Koncity <pkoncity@redhat.com>
 test: ./runtest.sh
 require:

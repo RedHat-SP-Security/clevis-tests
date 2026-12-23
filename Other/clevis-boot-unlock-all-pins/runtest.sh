@@ -105,12 +105,16 @@ rlJournalStart
     # Verify Tang is responsive over TLS on the new dynamic port
     rlRun "curl -k https://$TANG_IP:$TANG_PORT/adv" 0 "Verify Tang is responsive"
 
-    # When the host jose can provide ML-KEM-768, the Tang server also
-    # serves the KEM advertisement and the VM snippet can add a hybrid
-    # tang-pqc boot binding. The thumbprint pins the VM-side binding to
-    # this server's signing key.
+    # The VM snippet adds a hybrid tang-pqc boot binding only when the
+    # host confirms its own Tang server is hybrid-capable: jose can
+    # provide the ML-KEM-768 key AND the running server reports
+    # hybrid_recovery. The thumbprint pins the VM-side binding to this
+    # server's signing key; when it stays empty the host itself decided
+    # the hybrid stack is unavailable and the snippet skips cleanly.
     TANG_PQC_THP=""
-    if tang_has_kem; then
+    if tang_has_kem \
+       && curl -ksf --connect-timeout 5 --max-time 10 "https://${TANG_IP}:${TANG_PORT}/version" \
+          | grep -Eq '"hybrid_recovery" *: *true'; then
         TANG_PQC_THP="$(jose jwk thp -i tangd/db/sig.jwk)"
     fi
     rlLogInfo "TANG_PQC_THP: ${TANG_PQC_THP:-<unset> - the hybrid boot binding will be skipped}"
@@ -285,11 +289,15 @@ EOF
         rlRun "vmCmd ${ADDR} 'journalctl -b | grep -Ec \"Finished systemd-cryptsetup|Finished Cryptography Setup\"'" 0 \
           "Early-boot unlock finished with the hybrid binding present"
       elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-failed" >/dev/null 2>&1; then
-        rlFail "The hybrid tang-pqc boot binding was attempted but did not complete on every LUKS device"
+        rlFail "The hybrid tang-pqc boot binding was attempted (or its availability probe failed) but did not complete on every LUKS device"
       elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-in-progress" >/dev/null 2>&1; then
         rlFail "The hybrid tang-pqc boot binding was interrupted before reaching a terminal outcome"
+      elif vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-skipped" >/dev/null 2>&1; then
+        rlLogInfo "The tang-pqc pin is not present in the VM - skipping hybrid boot assertions (confirmed skip)"
+      elif [ -n "${TANG_PQC_THP}" ]; then
+        rlFail "The hybrid boot binding was requested but the VM recorded no outcome"
       else
-        rlLogInfo "No hybrid tang-pqc binding in the VM (pin or hybrid Tang server unavailable) - skipping hybrid boot assertions"
+        rlLogInfo "No hybrid stack on the test host - the hybrid boot binding was not requested"
       fi
 
       # Now we setup any extra VM repos.
