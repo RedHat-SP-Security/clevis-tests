@@ -22,20 +22,39 @@
 # the expected plaintext, catching accidental KDF or protocol
 # regressions.
 #
-# Usage: generate-fixture.sh OUTPUT_DIR   (e.g. ./v1)
+# Usage: generate-fixture.sh OUTPUT_DIR [PROTO_VER]   (e.g. ./v1 v1)
 #
 # The binding bakes http://localhost:45190 into its protected header;
 # the JWE protected header is the AAD, so the URL (and therefore the
 # port) can never be rewritten afterwards. The test serves the
 # committed tang keys on exactly that port.
+#
+# PROTO_VER selects the protocol version the fixture is labeled with;
+# only versions whose KDF construction constants are known here can be
+# generated. When the protocol evolves, add the new version's case
+# below with the constants merged upstream -- a future binding can
+# never be mislabeled as an earlier version.
 
 set -euo pipefail
 
 FIXTURE_PORT=45190
-KEM_ALG="ML-KEM-768"
 PLAINTEXT="t4.2-fixture-v1-plaintext"
 
-OUT="${1:?usage: generate-fixture.sh OUTPUT_DIR (e.g. ./v1)}"
+PROTO_VER="${2:-v1}"
+case "${PROTO_VER}" in
+    v1)
+        KEM_ALG="ML-KEM-768"
+        KDF_LABEL="NBDE-HYBRID-v1"
+        KDF_VERSION_BYTES="00:01"
+        KEM_VER="hybrid-v1"
+        ;;
+    *)
+        echo "unknown protocol version '${PROTO_VER}': add its KDF construction constants before generating fixtures for it" >&2
+        exit 1
+        ;;
+esac
+
+OUT="${1:?usage: generate-fixture.sh OUTPUT_DIR [PROTO_VER] (e.g. ./v1 v1)}"
 case "${OUT}" in
     /*) ;;
     *) OUT="$(pwd)/${OUT}" ;;
@@ -56,10 +75,12 @@ tangd="$(command -v tangd 2>/dev/null || true)"
 # otherwise race for it and the loser could encrypt against the
 # winner's tang server while committing its own keys -- an undecryptable
 # fixture. The lock also guards the port pre-check below against a
-# check-then-bind race. The lock path is predictable, so a planted
-# symlink is refused and the file is opened in append mode, which
-# never truncates an existing file.
-LOCK_FILE="${TMPDIR:-/tmp}/clevis-fixture-${FIXTURE_PORT}.lock"
+# check-then-bind race. The lock path is deliberately fixed (never
+# TMPDIR-derived) and shared with the test, so processes running under
+# different TMPDIR values still serialize on the same shared port. The
+# path is predictable, so a planted symlink is refused and the file is
+# opened in append mode, which never truncates an existing file.
+LOCK_FILE="/tmp/clevis-fixture-${FIXTURE_PORT}.lock"
 if [ -L "${LOCK_FILE}" ]; then
     echo "lock path ${LOCK_FILE} is a symlink; refusing to touch it" >&2
     exit 1
@@ -98,8 +119,17 @@ cleanup() {
         kill "${PID}" 2>/dev/null || :
         wait "${PID}" 2>/dev/null || :
     fi
-    [ -n "${TMP}" ] && rm -rf "${TMP}"
-    [ -d "${STAGE}" ] && rm -rf "${STAGE}"
+    # if-forms on purpose: a failing '[ ... ] && rm' as the last
+    # statement of an EXIT-trap function under 'set -e' would make the
+    # whole script exit non-zero even after a successful run (the
+    # staging directory is gone once it was published).
+    if [ -n "${TMP}" ]; then
+        rm -rf "${TMP}"
+    fi
+    if [ -d "${STAGE}" ]; then
+        rm -rf "${STAGE}"
+    fi
+    return 0
 }
 trap cleanup EXIT
 
@@ -110,11 +140,21 @@ jose jwk gen -i "{\"alg\":\"${KEM_ALG}\"}" -o "${STAGE}/tang-db/kem.jwk"
 
 TMP="$(mktemp -d)"
 
+# Nothing may listen on the fixture port on ANY address family: the
+# binding's URL says localhost, and a foreign listener on ::1 would
+# otherwise receive the requests while our IPv4-only socat runs.
+if ss -tln 2>/dev/null | grep -q ":${FIXTURE_PORT} "; then
+    echo "port ${FIXTURE_PORT} is already in use; free it first" >&2
+    exit 1
+fi
+
 # Serve from a copy so tangd never writes into the committed key
-# material (it may create cache files next to the keys).
+# material (it may create cache files next to the keys). 9>&- keeps the
+# lock out of the listener child: an orphaned socat must not hold the
+# lock after this script exits.
 cp -r "${STAGE}/tang-db" "${TMP}/db"
 nohup socat "tcp4-listen:${FIXTURE_PORT},bind=127.0.0.1,reuseaddr,fork" \
-    exec:"${tangd} ${TMP}/db" > "${TMP}/tang.log" 2>&1 &
+    exec:"${tangd} ${TMP}/db" > "${TMP}/tang.log" 2>&1 9>&- &
 PID=$!
 # Verify OUR listener holds the port. Without this a process that
 # slipped past the pre-check could be mistaken for readiness below and
@@ -127,13 +167,27 @@ if ! ss -tlnp 2>/dev/null | grep ":${FIXTURE_PORT} " | grep -q "pid=${PID},"; th
 fi
 
 for i in $(seq 1 30); do
-    curl -fsS "http://localhost:${FIXTURE_PORT}/adv" > /dev/null 2>&1 && break
+    curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${FIXTURE_PORT}/adv" > /dev/null 2>&1 && break
     kill -0 "${PID}" 2>/dev/null || { cat "${TMP}/tang.log" >&2; exit 1; }
     sleep 1
 done
-curl -fsS "http://localhost:${FIXTURE_PORT}/version" \
+curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${FIXTURE_PORT}/version" \
     | jq -e '.features.hybrid_recovery == true' > /dev/null \
     || { echo "tang does not report hybrid_recovery support" >&2; exit 1; }
+
+# localhost must resolve to OUR server: clevis encrypts against
+# http://localhost:<port>, and the request could be served by a foreign
+# listener on another loopback address. Verify the advertised signing
+# key is the one generated above before encrypting anything.
+adv_sig="$(curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${FIXTURE_PORT}/adv" \
+    | jq -j -r '.payload' | jose b64 dec -i- \
+    | jq -c '.keys[] | select(.alg == "ES512")' | head -1)"
+adv_thp="$(printf '%s' "${adv_sig}" | jose jwk thp -i-)"
+own_thp="$(jose jwk thp -i "${STAGE}/tang-db/sig.jwk")"
+if [ -z "${adv_thp}" ] || [ "${adv_thp}" != "${own_thp}" ]; then
+    echo "the tang answering on localhost:${FIXTURE_PORT} is not the generated server (sig thumbprint mismatch)" >&2
+    exit 1
+fi
 
 printf '%s' "${PLAINTEXT}" > "${STAGE}/expected.txt"
 clevis encrypt tang-pqc \
@@ -148,12 +202,16 @@ jq -n \
     --arg tang "$(rpm -q tang 2>/dev/null || echo unknown)" \
     --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg url "http://localhost:${FIXTURE_PORT}" \
+    --arg kdf_label "${KDF_LABEL}" \
+    --arg kdf_version_bytes "${KDF_VERSION_BYTES}" \
+    --arg kem_ver "${KEM_VER}" \
+    --arg suite "ECMR+${KEM_ALG}" \
     '{
         protocol: {
-            kdf_label: "NBDE-HYBRID-v1",
-            kdf_version_bytes: "00:01",
-            kem_ver: "hybrid-v1",
-            suite: "ECMR+ML-KEM-768"
+            kdf_label: $kdf_label,
+            kdf_version_bytes: $kdf_version_bytes,
+            kem_ver: $kem_ver,
+            suite: $suite
         },
         tang_url: $url,
         created: $date,

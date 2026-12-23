@@ -206,6 +206,13 @@ rlJournalStart
         done
 
         FIXTURES_DIR="$(pwd)/fixtures/protocol-versions"
+        # The fixture paths -- including the pwd-derived prefix -- reach
+        # rlRun command strings in the fixture phase below; refuse
+        # anything outside a plain character set, same as TMP_DIR above,
+        # so a crafted path can never change the meaning of those
+        # commands.
+        [[ "${FIXTURES_DIR}" =~ ^[A-Za-z0-9/._-]+$ ]] \
+            || rlDie "Fixture directory path is not shell-safe: ${FIXTURES_DIR}"
         rlLogInfo "Frozen fixture directory: ${FIXTURES_DIR}"
 
         TMP_DIR="$(mktemp -d)" || rlDie "Could not create temporary directory"
@@ -224,7 +231,7 @@ rlJournalStart
         TANG_PORT="${TANG_HTTP_PORT}"
         TANG_URL="http://localhost:${TANG_PORT}"
 
-        VERSION="$(curl -fsS "${TANG_URL}/version")" || rlDie "Local Tang /version endpoint is unavailable"
+        VERSION="$(curl -fsS --connect-timeout 5 --max-time 10 "${TANG_URL}/version")" || rlDie "Local Tang /version endpoint is unavailable"
         if [[ "$(jq -r '.features.hybrid_recovery // false' <<< "${VERSION}")" != "true" ]]; then
             rlDie "Local Tang does not report hybrid recovery support"
         fi
@@ -483,7 +490,11 @@ rlJournalStart
         # held is reported as port contention, separately from any
         # fixture decryption failure.
         fixture_contention=0
-        FIXTURE_LOCK="${TMPDIR:-/tmp}/clevis-fixture-${FIXTURE_TANG_PORT}.lock"
+        # The lock path is deliberately fixed (never TMPDIR-derived) and
+        # shared with generate-fixture.sh, so a generator and a test
+        # running under different TMPDIR values still serialize on the
+        # same shared port.
+        FIXTURE_LOCK="/tmp/clevis-fixture-${FIXTURE_TANG_PORT}.lock"
         if [ -L "${FIXTURE_LOCK}" ]; then
             rlFail "Fixture lock path ${FIXTURE_LOCK} is a symlink; refusing to touch it"
             fixture_contention=1
@@ -553,7 +564,10 @@ rlJournalStart
 
                 rm -rf "${TMP_DIR}/fixture-db"
                 cp -r "${fdir}/tang-db" "${TMP_DIR}/fixture-db"
-                if ! start_tang_http "${TMP_DIR}/fixture-db" "${FIXTURE_TANG_PORT}" "${TMP_DIR}/fixture-tang.log"; then
+                # 8>&- keeps the fixture lock out of the tangd/socat
+                # child: an orphaned listener must not hold the lock
+                # after the test exits.
+                if ! start_tang_http "${TMP_DIR}/fixture-db" "${FIXTURE_TANG_PORT}" "${TMP_DIR}/fixture-tang.log" 8>&-; then
                     rlFail "Could not start tang for fixture '${fname}' on port ${FIXTURE_TANG_PORT}: the port is baked into the frozen binding and cannot be changed, so free it and re-run"
                     continue
                 fi

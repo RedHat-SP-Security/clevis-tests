@@ -338,9 +338,17 @@ start_tang_http() {
 # for the port (e.g. the starter ran inside a command substitution), it
 # falls back to killing whatever listens on the port, matching the
 # historical fuser-based behavior.
-# Drops the PID bookkeeping entry for PORT. Called by stop_tang_http
-# after the listener is stopped, so a second stop call for the same
-# port can never kill an unrelated process that reused the PID.
+# Ports whose listener this shell started with start_tang_http and has
+# already stopped. A second stop call for one of these is a no-op:
+# killing whatever happened to rebind the port would be wrong, and the
+# fuser fallback below is only for ports whose listener was never ours
+# (e.g. a starter that ran inside a command substitution).
+_TANG_HTTP_STOPPED=""
+
+# Drops the PID bookkeeping entry for PORT and remembers the port as
+# stopped. Called by stop_tang_http after the listener is stopped, so
+# a second stop call can neither kill a reused PID nor reach the fuser
+# fallback for the port.
 _tang_http_forget() { # PORT
     local port="$1" entry rebuilt=""
     for entry in $_TANG_HTTP_PIDS; do
@@ -348,6 +356,17 @@ _tang_http_forget() { # PORT
         rebuilt="${rebuilt:+${rebuilt} }${entry}"
     done
     _TANG_HTTP_PIDS="${rebuilt}"
+    _TANG_HTTP_STOPPED="${_TANG_HTTP_STOPPED:+${_TANG_HTTP_STOPPED} }${port}"
+}
+
+# True when PORT was managed by this shell and its listener already
+# stopped.
+_tang_http_was_stopped() { # PORT
+    local port="$1" entry
+    for entry in $_TANG_HTTP_STOPPED; do
+        [ "${entry}" = "$port" ] && return 0
+    done
+    return 1
 }
 
 stop_tang_http() {
@@ -359,6 +378,11 @@ stop_tang_http() {
             wait "$pid" 2>/dev/null || :
         fi
         _tang_http_forget "$port"
+        return 0
+    fi
+
+    if _tang_http_was_stopped "$port"; then
+        rlLogInfo "tangd on port $port was already stopped; ignoring the repeated stop" 1>&2
         return 0
     fi
 
