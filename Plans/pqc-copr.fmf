@@ -24,6 +24,7 @@ discover:
 #      - /Sanity/hybrid-kem-no-fallback
       - /Sanity/pin-tang
       - /Sanity/bind-luks
+      - /Sanity/hybrid-kdf-version-compat
 
 execute:
   how: tmt

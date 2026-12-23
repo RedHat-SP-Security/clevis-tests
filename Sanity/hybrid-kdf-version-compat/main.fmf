@@ -1,0 +1,59 @@
+summary: Verify hybrid KDF version dispatch and protocol backward compatibility
+description: |
+    Tier 4 (T4.2) backward-compatibility coverage for the hybrid
+    tang-pqc pin. The KDF is the principal compatibility risk: unlike a
+    software version mismatch, a KDF dispatch bug silently derives the
+    wrong disk key and leaves the disk permanently locked with no error
+    to diagnose.
+
+    Phases: (1) dispatch selects the hybrid v1 KDF construction
+    (NBDE-HYBRID-v1) for tang-pqc bindings and the classical ECDH-ES
+    construction for tang bindings on the same stack; (2) the client
+    rejects a foreign /rec-kem protocol version (kem_ver) with a clear
+    error instead of accepting the version change; (3) classical and
+    hybrid bindings coexist on one LUKS2 volume and each unlocks
+    through its own token; (4) KDF mismatches (tampered KEM algorithm,
+    corrupted KEM ciphertext) fail loudly and never emit a wrong
+    plaintext; (5) a KDF mismatch at the LUKS level leaves no partial
+    state and no metadata damage; (6) tampered binding markers (pin,
+    kem_kid, missing epk) are rejected with identifiable errors; (7)
+    frozen fixture bindings under fixtures/protocol-versions/ decrypt
+    to the expected plaintext on every run, catching accidental KDF
+    regressions.
+
+    The /rec-kem protocol version (hybrid-v1) and the v1 KDF
+    construction are merged upstream (clevis v26); new fixtures are
+    added under fixtures/protocol-versions/ each time the protocol
+    evolves, and the fixture phase fails closed until they are
+    committed.
+contact: Adam Prikryl <aprikryl@redhat.com>
+component:
+  - clevis
+  - tang
+  - jose
+test: ./runtest.sh
+framework: beakerlib
+require:
+  - curl
+  - cryptsetup
+  - jose
+  - jq
+  - python3
+  - psmisc
+  - tang
+  - socat
+recommend:
+  - clevis-pin-tang-pqc
+duration: 30m
+enabled: true
+tag:
+  - pqc
+  - backward-compat
+  - hybrid
+  - Tier4
+tier: '4'
+adjust:
+  - enabled: false
+    when: distro < rhel-10.4 or distro < fedora-46 or distro <= centos-stream-10
+    continue: false
+id: 7513fde7-3817-4134-8a23-f73902be3a27

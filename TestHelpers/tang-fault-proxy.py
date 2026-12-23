@@ -17,16 +17,49 @@ contain several comma-separated modes:
   tamper-tang-pub  replace tang_pub in /rec/<kid> POST responses with the
                    key loaded from the optional fake-key file (simulates
                    a MITM returning a mismatched server key)
+  tamper-kem-ver   rewrite the transport JWE in /rec-kem/<kid> POST
+                   responses so its protected header claims a foreign
+                   protocol version (kem_ver: "hybrid-v2"); a client
+                   implementing hybrid-v1 must reject the response
+                   instead of accepting the version change
 
 Every request is appended to the events file as "METHOD /path" so tests
 can prove which endpoints a client actually contacted.
 """
 
+import base64
 import http.client
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+
+def b64url_decode(data):
+    """Decode unpadded URL-safe Base64 (the JOSE codec's format)."""
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+def b64url_encode(raw):
+    """Encode URL-safe Base64 without padding, like jose does."""
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def tamper_kem_ver(compact_jwe, version="hybrid-v2"):
+    """Rewrite kem_ver in the protected header of a compact JWE.
+
+    The header is plain Base64 in the compact form, so it can be
+    rewritten without invalidating anything but the authentication tag
+    of the transport JWE -- which is exactly what a future protocol
+    version served by an upgraded (or hostile) tang would look like to
+    a client that pins hybrid-v1.
+    """
+    parts = compact_jwe.split(".")
+    header = json.loads(b64url_decode(parts[0]))
+    header["kem_ver"] = version
+    parts[0] = b64url_encode(
+        json.dumps(header, separators=(",", ":")).encode())
+    return ".".join(parts)
 
 
 class TangFaultProxy(BaseHTTPRequestHandler):
@@ -119,6 +152,17 @@ class TangFaultProxy(BaseHTTPRequestHandler):
                 response_body = json.dumps(document).encode()
             except (OSError, ValueError):
                 self.send_error(502, "could not tamper /rec response")
+                return
+
+        if "tamper-kem-ver" in modes and self.command == "POST" \
+                and path.startswith("/rec-kem/"):
+            try:
+                document = json.loads(response_body)
+                document["tang_encrypted_key"] = tamper_kem_ver(
+                    document["tang_encrypted_key"])
+                response_body = json.dumps(document).encode()
+            except (KeyError, TypeError, ValueError):
+                self.send_error(502, "could not tamper /rec-kem response")
                 return
 
         self.send_response(response_status, response_reason)
