@@ -338,6 +338,18 @@ start_tang_http() {
 # for the port (e.g. the starter ran inside a command substitution), it
 # falls back to killing whatever listens on the port, matching the
 # historical fuser-based behavior.
+# Drops the PID bookkeeping entry for PORT. Called by stop_tang_http
+# after the listener is stopped, so a second stop call for the same
+# port can never kill an unrelated process that reused the PID.
+_tang_http_forget() { # PORT
+    local port="$1" entry rebuilt=""
+    for entry in $_TANG_HTTP_PIDS; do
+        [ "${entry%%=*}" = "$port" ] && continue
+        rebuilt="${rebuilt:+${rebuilt} }${entry}"
+    done
+    _TANG_HTTP_PIDS="${rebuilt}"
+}
+
 stop_tang_http() {
     local port="$1" pid
 
@@ -346,6 +358,7 @@ stop_tang_http() {
             rlRun "kill $pid" 0 "Stopping tangd pid $pid on port $port"
             wait "$pid" 2>/dev/null || :
         fi
+        _tang_http_forget "$port"
         return 0
     fi
 

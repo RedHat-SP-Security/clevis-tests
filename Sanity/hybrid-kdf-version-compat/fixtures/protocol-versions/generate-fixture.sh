@@ -79,36 +79,40 @@ if [ -e "${OUT}" ]; then
     exit 1
 fi
 
-# Cleanup is armed before anything creates ${OUT}, so a failure at any
-# later point removes the partial output directory and generation can
-# be retried; a completed run sets FINISHED and preserves it.
+# The fixture is built in a private staging directory and published
+# with a single rename, so ${OUT} either does not exist or is complete:
+# an interrupted generation leaves no partial directory behind (the
+# next run does not refuse a leftover), and every key file is created
+# inside a mode-0700 mktemp directory that an attacker cannot predict
+# or pre-populate with symlinks. The parent of ${OUT} must already
+# exist -- it is never created here, so a raced or symlinked path
+# cannot be followed.
+OUT_PARENT="$(dirname "${OUT}")"
+[ -d "${OUT_PARENT}" ] || { echo "output parent ${OUT_PARENT} does not exist" >&2; exit 1; }
+STAGE="$(mktemp -d "${OUT_PARENT}/.fixture-gen.XXXXXXXX")"
+
 TMP=""
 PID=""
-FINISHED=0
-OUT_CREATED=0
 cleanup() {
     if [ -n "${PID}" ]; then
         kill "${PID}" 2>/dev/null || :
         wait "${PID}" 2>/dev/null || :
     fi
     [ -n "${TMP}" ] && rm -rf "${TMP}"
-    if [ "${FINISHED}" != "1" ] && [ "${OUT_CREATED}" = "1" ]; then
-        rm -rf "${OUT}"
-    fi
+    [ -d "${STAGE}" ] && rm -rf "${STAGE}"
 }
 trap cleanup EXIT
 
-mkdir -p "${OUT}/tang-db"
-OUT_CREATED=1
-jose jwk gen -i '{"alg":"ES512"}' -o "${OUT}/tang-db/sig.jwk"
-jose jwk gen -i '{"alg":"ECMR"}' -o "${OUT}/tang-db/exc.jwk"
-jose jwk gen -i "{\"alg\":\"${KEM_ALG}\"}" -o "${OUT}/tang-db/kem.jwk"
+mkdir -p "${STAGE}/tang-db"
+jose jwk gen -i '{"alg":"ES512"}' -o "${STAGE}/tang-db/sig.jwk"
+jose jwk gen -i '{"alg":"ECMR"}' -o "${STAGE}/tang-db/exc.jwk"
+jose jwk gen -i "{\"alg\":\"${KEM_ALG}\"}" -o "${STAGE}/tang-db/kem.jwk"
 
 TMP="$(mktemp -d)"
 
 # Serve from a copy so tangd never writes into the committed key
 # material (it may create cache files next to the keys).
-cp -r "${OUT}/tang-db" "${TMP}/db"
+cp -r "${STAGE}/tang-db" "${TMP}/db"
 nohup socat "tcp4-listen:${FIXTURE_PORT},bind=127.0.0.1,reuseaddr,fork" \
     exec:"${tangd} ${TMP}/db" > "${TMP}/tang.log" 2>&1 &
 PID=$!
@@ -131,11 +135,11 @@ curl -fsS "http://localhost:${FIXTURE_PORT}/version" \
     | jq -e '.features.hybrid_recovery == true' > /dev/null \
     || { echo "tang does not report hybrid_recovery support" >&2; exit 1; }
 
-printf '%s' "${PLAINTEXT}" > "${OUT}/expected.txt"
+printf '%s' "${PLAINTEXT}" > "${STAGE}/expected.txt"
 clevis encrypt tang-pqc \
     "{\"url\":\"http://localhost:${FIXTURE_PORT}\",\"alg\":\"${KEM_ALG}\"}" \
-    -y < "${OUT}/expected.txt" > "${OUT}/binding.jwe"
-clevis decrypt < "${OUT}/binding.jwe" | cmp -s - "${OUT}/expected.txt" \
+    -y < "${STAGE}/expected.txt" > "${STAGE}/binding.jwe"
+clevis decrypt < "${STAGE}/binding.jwe" | cmp -s - "${STAGE}/expected.txt" \
     || { echo "round-trip verification of the frozen binding failed" >&2; exit 1; }
 
 jq -n \
@@ -154,15 +158,28 @@ jq -n \
         tang_url: $url,
         created: $date,
         created_with: { clevis: $clevis, jose: $jose, tang: $tang }
-    }' > "${OUT}/metadata.json"
+    }' > "${STAGE}/metadata.json"
 
 kill "${PID}"
 wait "${PID}" 2>/dev/null || true
 PID=""
 
-# Only now is the fixture complete: the cleanup trap preserves the
-# output directory from this point on.
-FINISHED=1
+# Publish the completed fixture atomically. The rename replaces an
+# empty directory or a symlink at ${OUT} without following it, and
+# fails on a non-empty directory; the re-check plus the verification
+# below keep a lost race from being mistaken for success.
+if [ -e "${OUT}" ]; then
+    if [ ! -d "${OUT}" ] || [ -n "$(ls -A "${OUT}" 2>/dev/null)" ]; then
+        echo "refusing to publish: ${OUT} appeared during generation" >&2
+        exit 1
+    fi
+fi
+if ! mv -T "${STAGE}" "${OUT}" 2>/dev/null; then
+    echo "could not publish the fixture to ${OUT}" >&2
+    exit 1
+fi
+[ -f "${OUT}/metadata.json" ] \
+    || { echo "published fixture at ${OUT} is incomplete" >&2; exit 1; }
 
 echo "Fixture written to ${OUT}"
 echo "Commit it under fixtures/protocol-versions/ without further changes."
