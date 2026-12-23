@@ -272,8 +272,14 @@ EOF
       # early boot. The live recovery of the hybrid slot's passphrase
       # additionally proves the binding works in the booted VM.
       if vmCmd "${ADDR}" "test -f /root/hybrid-tang-pqc-bound" >/dev/null 2>&1; then
-        rlRun "grep -Eq 'POST /rec-kem' '${TANG_LOG}.boot'" 0 \
-          "The hybrid tang-pqc token ran its KEM recovery during early boot"
+        # Every LUKS device's hybrid token must have run its KEM
+        # recovery during early boot: one POST /rec-kem per device (and
+        # never fewer), counted from the boot-window Tang log snapshot.
+        luks_count="$(vmCmd "${ADDR}" "blkid -t TYPE=crypto_LUKS -o device | wc -l" 2>/dev/null | tail -1 | tr -d '[:space:]')"
+        rlAssertNotEquals "LUKS device count discovered in the VM" "" "${luks_count:-}"
+        rec_kem_count="$(grep -c 'POST /rec-kem' "${TANG_LOG}.boot" || true)"
+        rlAssertGreaterOrEqual "Every LUKS device ran its hybrid KEM recovery during early boot" \
+            "${rec_kem_count}" "${luks_count:-0}"
         rlRun "vmCmd ${ADDR} 'for dev in \$(blkid -t TYPE=crypto_LUKS -o device); do slot=\$(clevis luks list -d \"\$dev\" | grep -E \":[[:space:]]+tang-pqc([[:space:]]|\$)\" | head -1 | cut -d: -f1 | tr -d \" \"); [ -n \"\$slot\" ] || exit 1; clevis luks pass -d \"\$dev\" -s \"\$slot\" >/dev/null || exit 1; echo \"\$dev: hybrid slot \$slot recovered\"; done'" 0 \
           "The hybrid tang-pqc binding recovers its slot passphrase in the booted VM"
         rlRun "vmCmd ${ADDR} 'journalctl -b | grep -Ec \"Finished systemd-cryptsetup|Finished Cryptography Setup\"'" 0 \

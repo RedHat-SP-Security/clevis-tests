@@ -85,7 +85,6 @@ EOF
           sleep 0.1
         done
       done
-      rm -f /root/hybrid-tang-pqc-in-progress
       if [ -n "${bound}" ]; then
         touch /root/hybrid-tang-pqc-bound
         echo "hybrid tang-pqc boot binding: bound"
@@ -93,6 +92,11 @@ EOF
         touch /root/hybrid-tang-pqc-failed
         echo "hybrid tang-pqc boot binding: FAILED (attempted but a device did not bind)"
       fi
+      # Removed only after the terminal marker exists: an interruption
+      # at any point leaves either the in-progress marker alone (the
+      # host check fails) or a terminal marker alongside it (the host
+      # checks the terminal marker first).
+      rm -f /root/hybrid-tang-pqc-in-progress
     else
       echo "tang-pqc pin or hybrid Tang server unavailable - skipping hybrid boot binding"
     fi
