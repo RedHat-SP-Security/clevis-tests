@@ -40,10 +40,6 @@ case "${OUT}" in
     /*) ;;
     *) OUT="$(pwd)/${OUT}" ;;
 esac
-if [ -e "${OUT}" ]; then
-    echo "refusing to overwrite existing ${OUT}" >&2
-    exit 1
-fi
 
 for command in clevis clevis-encrypt-tang-pqc jose jq curl socat ss flock; do
     command -v "${command}" >/dev/null 2>&1 \
@@ -60,39 +56,55 @@ tangd="$(command -v tangd 2>/dev/null || true)"
 # otherwise race for it and the loser could encrypt against the
 # winner's tang server while committing its own keys -- an undecryptable
 # fixture. The lock also guards the port pre-check below against a
-# check-then-bind race.
+# check-then-bind race. The lock path is predictable, so a planted
+# symlink is refused and the file is opened in append mode, which
+# never truncates an existing file.
 LOCK_FILE="${TMPDIR:-/tmp}/clevis-fixture-${FIXTURE_PORT}.lock"
-exec 9>"${LOCK_FILE}"
+if [ -L "${LOCK_FILE}" ]; then
+    echo "lock path ${LOCK_FILE} is a symlink; refusing to touch it" >&2
+    exit 1
+fi
+exec 9>>"${LOCK_FILE}"
+if [ ! -f /proc/self/fd/9 ]; then
+    echo "lock path ${LOCK_FILE} is not a regular file" >&2
+    exit 1
+fi
 flock 9
 
-if ss -tln | grep -q ":${FIXTURE_PORT} "; then
-    echo "port ${FIXTURE_PORT} is already in use; free it first" >&2
+# The existence check runs under the lock: a second invocation that
+# waited above must not overwrite the first invocation's completed
+# fixture.
+if [ -e "${OUT}" ]; then
+    echo "refusing to overwrite existing ${OUT}" >&2
     exit 1
 fi
 
-mkdir -p "${OUT}/tang-db"
-jose jwk gen -i '{"alg":"ES512"}' -o "${OUT}/tang-db/sig.jwk"
-jose jwk gen -i '{"alg":"ECMR"}' -o "${OUT}/tang-db/exc.jwk"
-jose jwk gen -i "{\"alg\":\"${KEM_ALG}\"}" -o "${OUT}/tang-db/kem.jwk"
-
-TMP="$(mktemp -d)"
+# Cleanup is armed before anything creates ${OUT}, so a failure at any
+# later point removes the partial output directory and generation can
+# be retried; a completed run sets FINISHED and preserves it.
+TMP=""
 PID=""
 FINISHED=0
+OUT_CREATED=0
 cleanup() {
     if [ -n "${PID}" ]; then
         kill "${PID}" 2>/dev/null || :
         wait "${PID}" 2>/dev/null || :
     fi
-    rm -rf "${TMP}"
-    # A failed run must not leave a partial fixture behind: this script
-    # refuses to overwrite an existing output directory, so leftovers
-    # would block retries until they are cleaned up by hand. The
-    # output directory is preserved only after a fully successful run.
-    if [ "${FINISHED}" != "1" ]; then
+    [ -n "${TMP}" ] && rm -rf "${TMP}"
+    if [ "${FINISHED}" != "1" ] && [ "${OUT_CREATED}" = "1" ]; then
         rm -rf "${OUT}"
     fi
 }
 trap cleanup EXIT
+
+mkdir -p "${OUT}/tang-db"
+OUT_CREATED=1
+jose jwk gen -i '{"alg":"ES512"}' -o "${OUT}/tang-db/sig.jwk"
+jose jwk gen -i '{"alg":"ECMR"}' -o "${OUT}/tang-db/exc.jwk"
+jose jwk gen -i "{\"alg\":\"${KEM_ALG}\"}" -o "${OUT}/tang-db/kem.jwk"
+
+TMP="$(mktemp -d)"
 
 # Serve from a copy so tangd never writes into the committed key
 # material (it may create cache files next to the keys).

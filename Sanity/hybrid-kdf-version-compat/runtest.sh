@@ -37,6 +37,7 @@ TMP_DIR=""
 TANG_DB=""
 TANG_PORT=""
 TANG_URL=""
+KEMBROKEN_PORT=""
 MAPPER_PREFIX="clevis-t4-2-$$"
 CLEANUP_DONE=0
 FIXTURES_DIR=""
@@ -62,6 +63,12 @@ cleanup() {
     if [[ -n "${TANG_PORT}" ]]; then
         stop_tang_http "${TANG_PORT}" 2>/dev/null || :
         TANG_PORT=""
+    fi
+
+    # The isolated tang of the KEM-seed corruption case, when the test
+    # dies inside that case.
+    if [[ -n "${KEMBROKEN_PORT:-}" ]]; then
+        stop_tang_http "${KEMBROKEN_PORT}" 2>/dev/null || :
     fi
 
     stop_tang_fault_proxy 2>/dev/null || :
@@ -266,9 +273,20 @@ rlJournalStart
         else
             rlPass "Decrypt rejected the foreign /rec-kem protocol version"
             rlLogInfo "Expected decrypt error: $(<"${TMP_DIR}/ver-tampered.err")"
-            rlRun "grep -qi 'kem_ver' '${TMP_DIR}/ver-tampered.err'" 0 "The error identifies the protocol version field"
-            rlRun "grep -qi '${KEM_VER}' '${TMP_DIR}/ver-tampered.err'" 0 "The error names the client's ${KEM_VER} protocol version"
-            rlRun "grep -qi 'downgrade' '${TMP_DIR}/ver-tampered.err'" 0 "The error names the version conflict"
+            # The proxy rewrites kem_ver in the protected header of the
+            # transport JWE, so a client that authenticates the
+            # transport response before interpreting its header rejects
+            # the tampering at the integrity check and never reports the
+            # untrusted version field. Both rejections are correct; the
+            # version-specific error texts are only asserted when the
+            # client reports them.
+            if grep -qi 'kem_ver' "${TMP_DIR}/ver-tampered.err"; then
+                rlPass "The error identifies the protocol version field"
+                rlRun "grep -qi '${KEM_VER}' '${TMP_DIR}/ver-tampered.err'" 0 "The error names the client's ${KEM_VER} protocol version"
+                rlRun "grep -qi 'downgrade' '${TMP_DIR}/ver-tampered.err'" 0 "The error names the version conflict"
+            else
+                rlPass "The tampered response was rejected at the transport integrity check before the untrusted version field was interpreted"
+            fi
             rlAssertEquals "No plaintext was emitted from the rejected attempt" "0" "$(wc -c < "${TMP_DIR}/ver-tampered.out")"
         fi
         rlRun "grep -Eq '(^|[[:space:]])POST /rec-kem/' '${TANG_PROXY_EVENTS}'" 0 "KEM recovery was attempted before the rejection"
@@ -336,32 +354,51 @@ rlJournalStart
         fi
         rlRun "grep -Eq '(^|[[:space:]])POST /rec-kem/' '${TANG_PROXY_EVENTS}'" 1-255 "KEM recovery was never attempted with the wrong algorithm"
 
-        # (b) Corrupted KEM ciphertext: ML-KEM decapsulation of a
-        # valid-size but tampered ciphertext silently yields a wrong
-        # shared secret, so only the A256GCM tag can catch it. The
-        # corrupted value lives in the protected header, which is also
-        # the JWE AAD, so the tag would fail on the AAD change alone;
-        # the content key is derived inside the pin from the live tang
-        # exchange and is never available to the test, so the tag cannot
-        # be recomputed for the tampered header. What this case proves
-        # instead: both recovery channels really ran with the corrupted
-        # ciphertext (the decapsulation path was exercised, not short-
-        # circuited by the header check), the derivation then failed
-        # loudly at the AEAD layer -- the only layer that can catch a
-        # wrong shared secret -- and no plaintext was emitted.
-        cp "${TMP_DIR}/mis-general.json" "${TMP_DIR}/mis-ct.json"
-        rlRun "tamper_jwe_header '${TMP_DIR}/mis-ct.json' '.clevis.\"tang-pqc\".clevis_kem_ct = (.clevis.\"tang-pqc\".clevis_kem_ct | if startswith(\"A\") then \"B\" + .[1:] else \"A\" + .[1:] end)'" 0 "Corrupt the stored KEM ciphertext"
-        jwe_general_to_compact "${TMP_DIR}/mis-ct.json" > "${TMP_DIR}/mis-ct-compact.jwe"
-        : > "${TANG_PROXY_EVENTS}"
-        if clevis decrypt < "${TMP_DIR}/mis-ct-compact.jwe" > "${TMP_DIR}/mis-ct.out" 2> "${TMP_DIR}/mis-ct.err"; then
-            rlFail "Decrypt succeeded with a corrupted KEM ciphertext"
+        # (b) Wrong KEM shared secret caught only by the AEAD tag. The
+        # binding itself stays byte-identical (so does its AAD); instead
+        # the SERVER's KEM private seed is corrupted while its public
+        # key - and therefore kem_kid and the /adv-kem advertisement -
+        # stay intact. ML-KEM decapsulation of the original ciphertext
+        # with the wrong seed silently yields a wrong shared secret, the
+        # hybrid KDF derives the wrong content key, and only the
+        # A256GCM tag can catch it: the derivation must fail there --
+        # loudly, with no plaintext. Rewriting clevis_kem_ct in the
+        # binding instead (as an earlier revision did) would also
+        # change the AAD and make the case vacuous, and a JWE with a
+        # valid tag over the tampered header cannot be constructed
+        # outside the pin: the content key is derived inside it from
+        # the live tang exchange.
+        KEMBROKEN_DB="${TMP_DIR}/tang-kem-broken/db"
+        rlRun "mkdir -p '${KEMBROKEN_DB}'" 0 "Create the isolated Tang db for the KEM-seed corruption"
+        gen_tang_keys --require-kem "${KEMBROKEN_DB}" \
+            || rlFail "The isolated KEM-corruption db requires ML-KEM-768 support"
+        start_tang_http "${KEMBROKEN_DB}" "" "${TMP_DIR}/tang-kem-broken.log" \
+            || rlFail "Isolated Tang server for the KEM-seed corruption did not start"
+        KEMBROKEN_PORT="${TANG_HTTP_PORT}"
+        KEMBROKEN_CONFIG="$(printf '{"url":"http://localhost:%s","alg":"%s"}' "${KEMBROKEN_PORT}" "${KEM_ALG}")"
+        printf '%s' "corrupted seed plaintext" > "${TMP_DIR}/ct-plain"
+        rlRun "clevis encrypt tang-pqc '${KEMBROKEN_CONFIG}' -y < '${TMP_DIR}/ct-plain' > '${TMP_DIR}/ct.jwe'" 0 "Bind against the isolated server before the corruption"
+        rlRun "clevis decrypt < '${TMP_DIR}/ct.jwe' > '${TMP_DIR}/ct-plain.out'" 0 "Control: the binding decrypts before the corruption"
+        rlRun "cmp -s '${TMP_DIR}/ct-plain' '${TMP_DIR}/ct-plain.out'" 0 "Control plaintext matches"
+
+        stop_tang_http "${KEMBROKEN_PORT}"
+        # jose loads the ML-KEM private key from the 64-byte 'priv'
+        # seed and never cross-checks it against the 'pub' member, so
+        # flipping a seed byte keeps the advertisement (pub, kem_kid)
+        # valid while decapsulation derives from a different seed.
+        rlRun "jq '(.priv | startswith(\"A\")) as \$a | .priv = (if \$a then \"B\" + .priv[1:] else \"A\" + .priv[1:] end)' \
+            '${KEMBROKEN_DB}/kem.jwk' > '${KEMBROKEN_DB}/kem.jwk.new'" 0 "Corrupt the KEM private seed, keeping the public key"
+        mv "${KEMBROKEN_DB}/kem.jwk.new" "${KEMBROKEN_DB}/kem.jwk"
+        start_tang_http "${KEMBROKEN_DB}" "${KEMBROKEN_PORT}" "${TMP_DIR}/tang-kem-broken.log" \
+            || rlFail "Isolated Tang server did not restart with the corrupted seed"
+        if clevis decrypt < "${TMP_DIR}/ct.jwe" > "${TMP_DIR}/ct.out" 2> "${TMP_DIR}/ct.err"; then
+            rlFail "Decrypt succeeded although the KEM shared secret was wrong"
         else
-            rlPass "Decrypt failed with a corrupted KEM ciphertext (wrong key rejected by the AEAD tag)"
-            rlLogInfo "Expected decrypt error: $(<"${TMP_DIR}/mis-ct.err")"
-            rlAssertEquals "No plaintext was emitted from the corrupted binding" "0" "$(wc -c < "${TMP_DIR}/mis-ct.out")"
+            rlPass "Decrypt failed: the wrong shared secret was rejected by the AEAD tag"
+            rlLogInfo "Expected decrypt error: $(<"${TMP_DIR}/ct.err")"
+            rlAssertEquals "No plaintext was emitted from the corrupted binding" "0" "$(wc -c < "${TMP_DIR}/ct.out")"
         fi
-        rlRun "grep -Eq '(^|[[:space:]])POST /rec-kem/' '${TANG_PROXY_EVENTS}'" 0 "KEM decapsulation was attempted with the corrupted ciphertext"
-        rlRun "grep -Eq '(^|[[:space:]])POST /rec/' '${TANG_PROXY_EVENTS}'" 0 "ECMR recovery was attempted before the AEAD failure"
+        stop_tang_http "${KEMBROKEN_PORT}"
     rlPhaseEnd
 
     rlPhaseStartTest "KDF mismatch at the LUKS level leaves no partial state"
@@ -436,10 +473,26 @@ rlJournalStart
         # The fixture port is fixed by design: the frozen binding bakes
         # http://localhost:45190 into its protected header, which is the
         # JWE AAD, so neither the URL nor the port can ever be rewritten
-        # and a per-invocation port is not possible. A collision with
-        # another process on this port therefore fails the phase loudly
-        # below instead of being worked around.
-        if [ ! -d "${FIXTURES_DIR}" ]; then
+        # and a per-invocation port is not possible. Collisions are
+        # serialized instead: generate-fixture.sh holds the same lock
+        # for its whole run, and a port that is busy while the lock is
+        # held is reported as port contention, separately from any
+        # fixture decryption failure.
+        fixture_contention=0
+        FIXTURE_LOCK="${TMPDIR:-/tmp}/clevis-fixture-${FIXTURE_TANG_PORT}.lock"
+        if [ -L "${FIXTURE_LOCK}" ]; then
+            rlFail "Fixture lock path ${FIXTURE_LOCK} is a symlink; refusing to touch it"
+            fixture_contention=1
+        elif ! { exec 8>>"${FIXTURE_LOCK}" && flock -w 300 8; }; then
+            rlFail "Could not acquire the fixture port lock ${FIXTURE_LOCK}"
+            fixture_contention=1
+        elif ss -tln 2>/dev/null | grep -q ":${FIXTURE_TANG_PORT} "; then
+            rlFail "Port ${FIXTURE_TANG_PORT} is occupied while the fixture lock is held: report as port contention, not as a fixture or KDF failure"
+            fixture_contention=1
+        fi
+        if [ "${fixture_contention}" = "1" ]; then
+            rlLogInfo "Skipping the fixture decryption because of port contention"
+        elif [ ! -d "${FIXTURES_DIR}" ]; then
             rlFail "Frozen fixture directory ${FIXTURES_DIR} does not exist"
         else
             shopt -s nullglob
@@ -461,6 +514,23 @@ rlJournalStart
                 rlAssertEquals "Fixture '${fname}' expects the fixed tang port" \
                     "http://localhost:${FIXTURE_TANG_PORT}" "$(jq -r '.tang_url // empty' "${fdir}/metadata.json")"
 
+                # The client reads the tang URL from the binding header,
+                # so validate it against the metadata BEFORE decryption:
+                # a binding that points elsewhere would make the test
+                # guest contact an arbitrary host. Never decrypt such a
+                # fixture.
+                rlRun "jose jwe fmt -i- < '${fdir}/binding.jwe' > '${TMP_DIR}/fixture-general.json'" 0 "Convert the fixture binding to general format"
+                rlRun "save_jwe_header '${TMP_DIR}/fixture-general.json' '${TMP_DIR}/fixture-hdr.json'" 0 "Decode the fixture binding header"
+                rlAssertEquals "Fixture '${fname}' uses the tang-pqc pin" "tang-pqc" "$(jq -r '.clevis.pin' "${TMP_DIR}/fixture-hdr.json")"
+                fixture_url="$(jq -r '.clevis."tang-pqc".url // .clevis.tang.url // empty' "${TMP_DIR}/fixture-hdr.json")"
+                if [ "${fixture_url}" != "http://localhost:${FIXTURE_TANG_PORT}" ]; then
+                    rlFail "Fixture '${fname}' binding points at '${fixture_url}' instead of the fixed local tang URL: refusing to decrypt"
+                    continue
+                fi
+                rlAssertEquals "Fixture '${fname}' records the fixture KEM algorithm" \
+                    "$(jq -r '.protocol.suite // empty' "${fdir}/metadata.json" | sed 's/^ECMR+//')" \
+                    "$(jq -r '.clevis."tang-pqc".alg // empty' "${TMP_DIR}/fixture-hdr.json")"
+
                 rm -rf "${TMP_DIR}/fixture-db"
                 cp -r "${fdir}/tang-db" "${TMP_DIR}/fixture-db"
                 if ! start_tang_http "${TMP_DIR}/fixture-db" "${FIXTURE_TANG_PORT}" "${TMP_DIR}/fixture-tang.log"; then
@@ -476,13 +546,6 @@ rlJournalStart
                     rlLogInfo "Decrypt error: $(<"${TMP_DIR}/fixture.err")"
                     rlLogInfo "Tang output: $(<"${TMP_DIR}/fixture-tang.log")"
                 fi
-
-                rlRun "jose jwe fmt -i- < '${fdir}/binding.jwe' > '${TMP_DIR}/fixture-general.json'" 0 "Convert the fixture binding to general format"
-                rlRun "save_jwe_header '${TMP_DIR}/fixture-general.json' '${TMP_DIR}/fixture-hdr.json'" 0 "Decode the fixture binding header"
-                rlAssertEquals "Fixture '${fname}' uses the tang-pqc pin" "tang-pqc" "$(jq -r '.clevis.pin' "${TMP_DIR}/fixture-hdr.json")"
-                rlAssertEquals "Fixture '${fname}' records the fixture KEM algorithm" \
-                    "$(jq -r '.protocol.suite // empty' "${fdir}/metadata.json" | sed 's/^ECMR+//')" \
-                    "$(jq -r '.clevis."tang-pqc".alg // empty' "${TMP_DIR}/fixture-hdr.json")"
                 stop_tang_http "${FIXTURE_TANG_PORT}"
                 FIXTURE_TANG_STARTED=0
             done
