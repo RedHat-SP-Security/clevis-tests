@@ -243,6 +243,13 @@ _tang_http_remember_pid() { # PORT PID — replaces any earlier entry for PORT
         rebuilt="${rebuilt:+${rebuilt} }${entry}"
     done
     _TANG_HTTP_PIDS="${rebuilt:+${rebuilt} }${port}=${pid}"
+    # A listener (re)started on this port supersedes the stopped state.
+    rebuilt=""
+    for entry in $_TANG_HTTP_STOPPED; do
+        [ "${entry}" = "$port" ] && continue
+        rebuilt="${rebuilt:+${rebuilt} }${entry}"
+    done
+    _TANG_HTTP_STOPPED="${rebuilt}"
 }
 
 _tang_http_pid_for() { # PORT -> echoes PID, fails when unknown
@@ -382,7 +389,17 @@ stop_tang_http() {
     fi
 
     if _tang_http_was_stopped "$port"; then
-        rlLogInfo "tangd on port $port was already stopped; ignoring the repeated stop" 1>&2
+        # The port was ours and its listener was already stopped. If
+        # something listens on it again, it is most plausibly a
+        # listener this test restarted (e.g. from a subshell, whose
+        # bookkeeping cannot reach the parent) -- clean it up rather
+        # than leaking it. An idle port stays untouched.
+        if ss -tln 2>/dev/null | grep -q ":${port} "; then
+            rlLogWarning "a listener is running on port $port although it was stopped before; falling back to fuser" 1>&2
+            fuser -s -k "$port/tcp" 2>/dev/null
+        else
+            rlLogInfo "tangd on port $port was already stopped; ignoring the repeated stop" 1>&2
+        fi
         return 0
     fi
 
@@ -486,7 +503,7 @@ save_jwe_header() {
 # mode 0600): a predictable path could be pre-created as a symlink by
 # a local user and would then be truncated by the redirect.
 grep_b64() {
-    local hdr
+    local hdr hdr_q
     hdr="$(mktemp "${TmpDir:-/tmp}/grep_b64.XXXXXX")" \
         || { rlFail "Cannot create a temporary file for grep_b64"; return 1; }
     if ! jose jwe fmt -i- < "$2" | jose fmt -j- -Og protected -u- \
@@ -495,7 +512,11 @@ grep_b64() {
         rm -f "${hdr}"
         return 1
     fi
-    rlRun "grep -q \"$1\" '${hdr}'" 0 \
+    # rlRun evaluates its string as a shell command, so the temp path
+    # is %q-quoted: a TMPDIR whose expansion contains shell syntax can
+    # never close the quoting and change the command's meaning.
+    hdr_q="$(printf '%q' "${hdr}")"
+    rlRun "grep -q \"$1\" ${hdr_q}" 0 \
         "Protected header of '$2' should contain '$1'" \
         || cat "${hdr}"
     rm -f "${hdr}"

@@ -90,7 +90,12 @@ if [ ! -f /proc/self/fd/9 ]; then
     echo "lock path ${LOCK_FILE} is not a regular file" >&2
     exit 1
 fi
-flock 9
+# Bounded wait: a stale or maliciously held lock must fail generation
+# within a fixed time instead of hanging forever.
+if ! flock -w 300 9; then
+    echo "could not acquire the fixture lock ${LOCK_FILE} within 300s" >&2
+    exit 1
+fi
 
 # The existence check runs under the lock: a second invocation that
 # waited above must not overwrite the first invocation's completed
@@ -195,6 +200,19 @@ clevis encrypt tang-pqc \
     -y < "${STAGE}/expected.txt" > "${STAGE}/binding.jwe"
 clevis decrypt < "${STAGE}/binding.jwe" | cmp -s - "${STAGE}/expected.txt" \
     || { echo "round-trip verification of the frozen binding failed" >&2; exit 1; }
+
+# The binding must actually carry the requested protocol version's
+# parameters: its stored KEM algorithm is the persisted protocol marker
+# of the binding (the /rec-kem kem_ver is not persisted in the JWE).
+# A client emitting a different protocol than PROTO_VER must be
+# refused rather than silently labeled.
+binding_alg="$(jose jwe fmt -i- < "${STAGE}/binding.jwe" \
+    | jose fmt -j- -Og protected -u- | jose b64 dec -i- \
+    | jose fmt -j- -Og clevis -Og tang-pqc -Og alg -u-)"
+if [ "${binding_alg}" != "${KEM_ALG}" ]; then
+    echo "the generated binding uses KEM algorithm '${binding_alg}' instead of the '${KEM_ALG}' required by protocol version ${PROTO_VER}" >&2
+    exit 1
+fi
 
 jq -n \
     --arg clevis "$(rpm -q clevis 2>/dev/null || echo unknown)" \

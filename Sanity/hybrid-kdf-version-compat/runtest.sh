@@ -404,7 +404,10 @@ rlJournalStart
         if clevis decrypt < "${TMP_DIR}/ct.jwe" > "${TMP_DIR}/ct.out" 2> "${TMP_DIR}/ct.err"; then
             rlFail "Decrypt succeeded although the server key material was corrupted"
         else
-            rlRun "grep -Eq 'HTTP 403|/rec' '${TMP_DIR}/ct.err'" 0 "The server rejected the key-mismatch recovery with an identifiable error"
+            # The trailing slash pins the match to the /rec endpoint:
+            # a /rec-kem failure must not satisfy the ECMR-rejection
+            # assertion.
+            rlRun "grep -Eq 'HTTP 403|/rec/' '${TMP_DIR}/ct.err'" 0 "The server rejected the key-mismatch recovery with an identifiable error"
             rlLogInfo "Expected decrypt error: $(<"${TMP_DIR}/ct.err")"
             rlAssertEquals "No plaintext was emitted from the corrupted binding" "0" "$(wc -c < "${TMP_DIR}/ct.out")"
         fi
